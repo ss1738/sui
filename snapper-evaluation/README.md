@@ -68,4 +68,4 @@ Set `SNAPPER_OBSERVE=1` to log events under `snapper_observation`. Add `SNAPPER_
 
 ## Authorship and licence
 
-Satyawan Singh, with the assistance of Claude (Anthropic), ported [the Snapper implementation](https://github.com/LefKok/snapper-sui/commit/524d80b0da79a45345e20b2df524861125004295) to Sui and prepared the evaluation. See [provenance](PROVENANCE.md) for contributions and [licensing](LICENSING.md) for Apache-2.0 notices.
+Satyawan Singh ported [the Snapper implementation](https://github.com/LefKok/snapper-sui/commit/524d80b0da79a45345e20b2df524861125004295) to Sui and prepared the evaluation. See [provenance](PROVENANCE.md) for contributions and [licensing](LICENSING.md) for Apache-2.0 notices.

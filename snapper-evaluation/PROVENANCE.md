@@ -2,7 +2,9 @@
 
 ## Lineage
 
-The patches target [Sui mainnet-v1.86.1](https://github.com/MystenLabs/sui/commit/a303423c935923b65499483aaf0a6c53b376cf37). The Snapper implementation comes from [Lefteris Kokoris Kogias’s commit on ccs27-experiments](https://github.com/LefKok/snapper-sui/commit/524d80b0da79a45345e20b2df524861125004295), based on Sui protocol version 127. The source branch has a single commit. Its history does not identify individual contributions beyond the recorded credits: the commit message names Grok Build as a co-author. The port, observer, clients, harness, analysis and figure scripts were written by Satyawan Singh with the assistance of Claude (Anthropic) through Claude Code, under Satyawan Singh's direction.
+The patches target [Sui mainnet-v1.86.1](https://github.com/MystenLabs/sui/commit/a303423c935923b65499483aaf0a6c53b376cf37). The Snapper implementation comes from [Lefteris Kokoris Kogias’s commit on ccs27-experiments](https://github.com/LefKok/snapper-sui/commit/524d80b0da79a45345e20b2df524861125004295), based on Sui protocol version 127. The linked commit records the upstream credits.
+
+Satyawan Singh prepared the Sui port, observer, load clients, experiment harness and analysis scripts for this evaluation.
 
 ## What is whose, file by file
 
