@@ -1,0 +1,66 @@
+{
+ "name": "open_loop_owned_transfer_latency_and_throughput",
+ "workload": {
+  "kind": "owned_transfer",
+  "contention": "none: every transaction spends its own owned coin and its own gas coin; no shared object; no conflicting transaction",
+  "arrival": "open loop, Poisson, schedule fixed before the run by c1_schedule.py",
+  "client": "the lifecycle client with --driver; the end event is effects certified by a quorum and seen by the client"
+ },
+ "ladder_rates_tps": [
+  10,
+  20,
+  50,
+  100,
+  200,
+  400
+ ],
+ "warmup_s": 30,
+ "measure_s": 120,
+ "drain_s": 60,
+ "seeds": [
+  101,
+  102,
+  103,
+  104,
+  105
+ ],
+ "invalid_run": [
+  "any validator disagreement",
+  "any panic",
+  "any refused or unaccounted transaction",
+  "a load generator that does not reach the offered rate by itself",
+  "a host that is not idle at the start",
+  "a binary whose hash differs from this file"
+ ],
+ "baseline_arm": "upstream",
+ "generator_lag_p99_ms_max": 20,
+ "generator_lag_max_ms": 200,
+ "topology": {
+  "validators": 4,
+  "host": "one machine, loopback"
+ },
+ "arms": [
+  {
+   "id": "upstream",
+   "role": "unmodified upstream Sui mainnet-v1.86.1 (a303423c9359)",
+   "binaries": {
+    "sui": "<sha256>",
+    "sui-node": "<sha256>"
+   },
+   "env": {}
+  },
+  {
+   "id": "observe_shared",
+   "role": "package source tree; observation of owned and shared-input transactions, nothing executed early",
+   "binaries": {
+    "sui": "<sha256>",
+    "sui-node": "<sha256>"
+   },
+   "env": {
+    "SNAPPER_OBSERVE": "1",
+    "SNAPPER_OBSERVE_SHARED": "1"
+   }
+  }
+ ],
+ "note": "Binary hashes are filled in by make_config.py from the binaries you built. The observer run uses --drain-s 20 (make_config.py --drain-s)."
+}

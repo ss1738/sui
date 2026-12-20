@@ -1,0 +1,13 @@
+run,kind,event,n,p50,p95,minimum,maximum
+mix_observe_shared,mixed,certificate,147,136.179,159.24939999999998,107.696,161.696
+mix_observe_shared,mixed,ordered,147,172.81800000000004,212.2346,111.502,218.73
+mix_observe_shared,mixed,ordered_minus_certificate,147,54.17,57.393699999999995,0.938,59.266
+mix_observe_shared,owned,certificate,291,133.463,158.49450000000002,106.988,161.611
+mix_observe_shared,owned,ordered,291,174.291,212.03050000000002,110.822,217.283
+mix_observe_shared,owned,ordered_minus_certificate,291,54.07,57.332,0.972,59.284
+mix_observe_shared,shared,certificate,136,135.35399999999998,159.98725000000002,106.059,163.096
+mix_observe_shared,shared,ordered,136,178.5815,213.83450000000002,112.808,219.474
+mix_observe_shared,shared,ordered_minus_certificate,136,54.599500000000006,57.452000000000005,1.512,59.271
+allmixed_observe_shared,mixed,certificate,604,134.4435,159.4632,107.63,163.354
+allmixed_observe_shared,mixed,ordered,604,178.8095,216.4684,110.252,223.853
+allmixed_observe_shared,mixed,ordered_minus_certificate,604,55.653999999999996,60.35289999999999,1.274,62.667

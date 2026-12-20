@@ -1,0 +1,4 @@
+ 13 files changed, 541 insertions(+), 21 deletions(-)
+a303423c935923b65499483aaf0a6c53b376cf37
+1e9c8ba600a6f29e8ca53e4107520d5149b93e31d03aab054add24c32ad5068e  0001-consensus-core-snapper-protocol-state.patch
+436d662e8b2806f27e068118c7bee7aabed8753b77fd2d1d807f1ca28540569d  0002-snapper-observation-records.patch

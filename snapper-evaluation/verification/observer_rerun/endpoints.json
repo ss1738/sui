@@ -1,0 +1,93 @@
+{
+ "problems": [],
+ "report": {
+  "classes": {
+   "mixed": {
+    "offered": 147,
+    "ordered_minus_certificate": {
+     "max_ms": 59.67,
+     "n": 147,
+     "p50_ms": 54.987,
+     "p95_ms": 58.013
+    },
+    "submit_to_both_ready": {
+     "max_ms": 219.122,
+     "n": 147,
+     "p50_ms": 181.959,
+     "p95_ms": 212.752
+    },
+    "submit_to_certificate": {
+     "max_ms": 161.748,
+     "n": 147,
+     "p50_ms": 137.247,
+     "p95_ms": 158.904
+    },
+    "submit_to_ordered": {
+     "max_ms": 219.122,
+     "n": 147,
+     "p50_ms": 181.959,
+     "p95_ms": 212.752
+    },
+    "unregistered": 0
+   },
+   "owned": {
+    "offered": 291,
+    "ordered_minus_certificate": {
+     "max_ms": 59.672,
+     "n": 291,
+     "p50_ms": 55.191,
+     "p95_ms": 58.07
+    },
+    "submit_to_both_ready": {
+     "max_ms": 216.906,
+     "n": 291,
+     "p50_ms": 177.328,
+     "p95_ms": 212.466
+    },
+    "submit_to_certificate": {
+     "max_ms": 161.446,
+     "n": 291,
+     "p50_ms": 132.786,
+     "p95_ms": 157.611
+    },
+    "submit_to_ordered": {
+     "max_ms": 216.906,
+     "n": 291,
+     "p50_ms": 177.328,
+     "p95_ms": 212.466
+    },
+    "unregistered": 0
+   },
+   "shared": {
+    "offered": 136,
+    "ordered_minus_certificate": {
+     "max_ms": 60.573,
+     "n": 136,
+     "p50_ms": 55.17,
+     "p95_ms": 58.302
+    },
+    "submit_to_both_ready": {
+     "max_ms": 218.714,
+     "n": 136,
+     "p50_ms": 173.92,
+     "p95_ms": 214.33
+    },
+    "submit_to_certificate": {
+     "max_ms": 162.254,
+     "n": 136,
+     "p50_ms": 131.658,
+     "p95_ms": 158.684
+    },
+    "submit_to_ordered": {
+     "max_ms": 218.714,
+     "n": 136,
+     "p50_ms": 173.92,
+     "p95_ms": 214.33
+    },
+    "unregistered": 0
+   }
+  },
+  "mechanism_measured": false,
+  "note": "timestamps of an observation; no early execution, no sequential comparator, no gain claim"
+ }
+}

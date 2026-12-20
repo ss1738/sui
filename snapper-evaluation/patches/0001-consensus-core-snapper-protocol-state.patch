@@ -1,0 +1,4015 @@
+diff --git a/consensus/core/src/authority_node.rs b/consensus/core/src/authority_node.rs
+index 203e5b0c..c5734632 100644
+--- a/consensus/core/src/authority_node.rs
++++ b/consensus/core/src/authority_node.rs
+@@ -42,6 +42,9 @@ use crate::{
+     peers_pool::PeersPool,
+     round_prober::{RoundProber, RoundProberHandle},
+     round_tracker::RoundTracker,
++    snapper::{
++        SnapperObjectKey, SnapperObjectStance, SnapperResolutionObservation, SnapperTransactionId,
++    },
+     storage::rocksdb_store::RocksDBStore,
+     subscriber::Subscriber,
+     synchronizer::{Synchronizer, SynchronizerHandle},
+@@ -127,6 +130,66 @@ impl ConsensusAuthority {
+         }
+     }
+ 
++    /// Evaluation hook used by the cross-layer Snapper benchmark.
++    ///
++    /// Read-only: this does not affect consensus behavior.
++    pub fn snapper_resolution_observation(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperResolutionObservation> {
++        match self {
++            Self::WithTonic(authority) => authority.snapper_resolution_observation(object),
++        }
++    }
++
++    /// Evaluation-only read-only hook.
++    pub fn snapper_own_stance(&self, object: &SnapperObjectKey) -> Option<SnapperObjectStance> {
++        match self {
++            Self::WithTonic(authority) => authority.snapper_own_stance(object),
++        }
++    }
++
++    /// Evaluation-only read-only hook.
++    pub fn snapper_has_transaction_certificate(&self, transaction: SnapperTransactionId) -> bool {
++        match self {
++            Self::WithTonic(authority) => {
++                authority.snapper_has_transaction_certificate(transaction)
++            }
++        }
++    }
++
++    /// Evaluation-only: whether an author's latest DAG branch sees the tx certificate.
++    pub fn snapper_author_certificate_visible(
++        &self,
++        author: usize,
++        transaction: SnapperTransactionId,
++    ) -> bool {
++        match self {
++            Self::WithTonic(authority) => {
++                authority.snapper_author_certificate_visible(author, transaction)
++            }
++        }
++    }
++
++    /// Evaluation-only: the stances behind a decided Abort.
++    pub fn snapper_abort_evidence(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> Option<crate::snapper::SnapperAbortEvidence> {
++        match self {
++            Self::WithTonic(authority) => {
++                authority.transaction_vote_tracker.snapper_abort_evidence(object)
++            }
++        }
++    }
++
++    /// Evaluation-only: sizes of the Snapper structures.
++    pub fn snapper_sizes(&self) -> Vec<(&'static str, usize)> {
++        match self {
++            Self::WithTonic(authority) => authority.transaction_vote_tracker.snapper_sizes(),
++        }
++    }
++
+     pub fn store(&self) -> Arc<RocksDBStore> {
+         match self {
+             Self::WithTonic(authority) => authority.store(),
+@@ -168,6 +231,7 @@ where
+     context: Arc<Context>,
+     start_time: Instant,
+     transaction_client: Arc<TransactionClient>,
++    transaction_vote_tracker: TransactionVoteTracker,
+     synchronizer: Arc<SynchronizerHandle>,
+     store: Arc<RocksDBStore>,
+     // Only use for verification and logging during shutdown.
+@@ -570,6 +634,7 @@ where
+             context,
+             start_time,
+             transaction_client: Arc::new(tx_client),
++            transaction_vote_tracker,
+             synchronizer,
+             store,
+             dag_state: Arc::downgrade(&dag_state),
+@@ -598,6 +663,7 @@ where
+             subscriber,
+             observer_service,
+             mut network_manager,
++            transaction_vote_tracker,
+         } = self;
+ 
+         info!(
+@@ -625,6 +691,7 @@ where
+             .observe(start_time.elapsed().as_secs_f64());
+ 
+         drop((
++            transaction_vote_tracker,
+             context,
+             transaction_client,
+             synchronizer,
+@@ -660,6 +727,38 @@ where
+         self.transaction_client.clone()
+     }
+ 
++    pub(crate) fn snapper_resolution_observation(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperResolutionObservation> {
++        self.transaction_vote_tracker
++            .snapper_resolution_observation(object)
++    }
++
++    pub(crate) fn snapper_own_stance(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperObjectStance> {
++        self.transaction_vote_tracker.snapper_own_stance(object)
++    }
++
++    pub(crate) fn snapper_has_transaction_certificate(
++        &self,
++        transaction: SnapperTransactionId,
++    ) -> bool {
++        self.transaction_vote_tracker
++            .snapper_has_transaction_certificate(transaction)
++    }
++
++    pub(crate) fn snapper_author_certificate_visible(
++        &self,
++        author: usize,
++        transaction: SnapperTransactionId,
++    ) -> bool {
++        self.transaction_vote_tracker
++            .snapper_author_certificate_visible(author, transaction)
++    }
++
+     pub(crate) fn store(&self) -> Arc<RocksDBStore> {
+         self.store.clone()
+     }
+diff --git a/consensus/core/src/block.rs b/consensus/core/src/block.rs
+index 5ecc1c6a..1fa1d209 100644
+--- a/consensus/core/src/block.rs
++++ b/consensus/core/src/block.rs
+@@ -20,6 +20,7 @@ use crate::{
+     context::Context,
+     ensure,
+     error::{ConsensusError, ConsensusResult},
++    snapper::SnapperObjectStanceVote,
+ };
+ 
+ pub(crate) const GENESIS_ROUND: Round = 0;
+@@ -88,6 +89,9 @@ pub trait BlockAPI {
+     /// Votes on if a transaction should be accepted or rejected.
+     fn transaction_votes(&self) -> &[BlockTransactionVotes];
+ 
++    /// Snapper object-level stance changes carried by this block.
++    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote];
++
+     /// Highest round for which this block does not carry implicit accept votes.
+     /// V1 and V2 use the genesis round because they have no cutoff.
+     fn transaction_votes_cutoff_round(&self) -> Round;
+@@ -184,6 +188,10 @@ impl BlockAPI for BlockV1 {
+         &[]
+     }
+ 
++    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
++        &[]
++    }
++
+     fn transaction_votes_cutoff_round(&self) -> Round {
+         GENESIS_ROUND
+     }
+@@ -206,6 +214,7 @@ pub(crate) struct BlockV2 {
+     ancestors: Vec<BlockRef>,
+     transactions: Vec<Transaction>,
+     transaction_votes: Vec<BlockTransactionVotes>,
++    snapper_object_stance_votes: Vec<SnapperObjectStanceVote>,
+     commit_votes: Vec<CommitVote>,
+     misbehavior_reports: Vec<MisbehaviorReport>,
+ }
+@@ -219,6 +228,7 @@ impl BlockV2 {
+         ancestors: Vec<BlockRef>,
+         transactions: Vec<Transaction>,
+         transaction_votes: Vec<BlockTransactionVotes>,
++        snapper_object_stance_votes: Vec<SnapperObjectStanceVote>,
+         commit_votes: Vec<CommitVote>,
+         misbehavior_reports: Vec<MisbehaviorReport>,
+     ) -> BlockV2 {
+@@ -230,6 +240,7 @@ impl BlockV2 {
+             ancestors,
+             transactions,
+             transaction_votes,
++            snapper_object_stance_votes,
+             commit_votes,
+             misbehavior_reports,
+         }
+@@ -244,6 +255,7 @@ impl BlockV2 {
+             ancestors: vec![],
+             transactions: vec![],
+             transaction_votes: vec![],
++            snapper_object_stance_votes: vec![],
+             commit_votes: vec![],
+             misbehavior_reports: vec![],
+         }
+@@ -287,6 +299,10 @@ impl BlockAPI for BlockV2 {
+         &self.transaction_votes
+     }
+ 
++    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
++        &self.snapper_object_stance_votes
++    }
++
+     fn transaction_votes_cutoff_round(&self) -> Round {
+         GENESIS_ROUND
+     }
+@@ -395,6 +411,10 @@ impl BlockAPI for BlockV3 {
+         &self.transaction_votes
+     }
+ 
++    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
++        &[]
++    }
++
+     fn transaction_votes_cutoff_round(&self) -> Round {
+         self.transaction_votes_cutoff_round
+     }
+@@ -771,6 +791,14 @@ impl TestBlock {
+         self
+     }
+ 
++    pub(crate) fn set_snapper_object_stance_votes(
++        mut self,
++        votes: Vec<SnapperObjectStanceVote>,
++    ) -> Self {
++        self.block.snapper_object_stance_votes = votes;
++        self
++    }
++
+     #[cfg(test)]
+     pub(crate) fn set_commit_votes(mut self, commit_votes: Vec<CommitVote>) -> Self {
+         self.block.commit_votes = commit_votes;
+@@ -881,4 +909,90 @@ mod tests {
+             assert_eq!(block.timestamp_ms(), TIMESTAMP_MS);
+         }
+     }
++
++    /// The field list of `BlockV2` as it is serialized by the unmodified upstream release.
++    #[derive(serde::Serialize)]
++    struct UpstreamBlockV2<'a> {
++        epoch: consensus_config::Epoch,
++        round: consensus_types::block::Round,
++        author: consensus_config::AuthorityIndex,
++        timestamp_ms: consensus_types::block::BlockTimestampMs,
++        ancestors: &'a [consensus_types::block::BlockRef],
++        transactions: &'a [crate::block::Transaction],
++        transaction_votes: &'a [crate::block::BlockTransactionVotes],
++        commit_votes: &'a [crate::commit::CommitVote],
++        misbehavior_reports: &'a [crate::block::MisbehaviorReport],
++    }
++
++    #[test]
++    fn test_blockv2_snapper_field_serialized_size() {
++        use consensus_types::block::BlockRef;
++
++        use crate::{
++            block::Transaction,
++            snapper::{
++                SnapperBottomReason, SnapperObjectKey, SnapperObjectStance, SnapperObjectStanceVote,
++            },
++        };
++
++        let ancestors = (0..4)
++            .map(|i| BlockRef {
++                round: 9,
++                author: consensus_config::AuthorityIndex::new_for_test(i),
++                digest: consensus_types::block::BlockDigest::MIN,
++            })
++            .collect::<Vec<_>>();
++        let transactions = (0..100)
++            .map(|i| Transaction::new(vec![i as u8; 350]))
++            .collect::<Vec<_>>();
++        let vote = SnapperObjectStanceVote {
++            object: SnapperObjectKey {
++                object_id: [7; 32],
++                version: 3,
++            },
++            stance: SnapperObjectStance::Bottom,
++            reason: SnapperBottomReason::Conflict,
++        };
++        let vote_bytes = bcs::to_bytes(&vote).unwrap().len();
++
++        let sizes = [0usize, 1, 3, 100]
++            .into_iter()
++            .map(|count| {
++                let block = TestBlock::new(10, 2)
++                    .set_ancestors_raw(ancestors.clone())
++                    .set_transactions(transactions.clone())
++                    .set_snapper_object_stance_votes(vec![vote; count])
++                    .build();
++                let signed = SignedBlock::new(block.clone(), &Context::new_for_test(4).1[2].1)
++                    .expect("signing");
++                let upstream = bcs::to_bytes(&(
++                    1u8,
++                    UpstreamBlockV2 {
++                        epoch: block.epoch(),
++                        round: block.round(),
++                        author: block.author(),
++                        timestamp_ms: block.timestamp_ms(),
++                        ancestors: block.ancestors(),
++                        transactions: block.transactions(),
++                        transaction_votes: block.transaction_votes(),
++                        commit_votes: block.commit_votes(),
++                        misbehavior_reports: block.misbehavior_reports(),
++                    },
++                ))
++                .unwrap()
++                .len();
++                let ported = bcs::to_bytes(&block).unwrap().len();
++                let signed_len = bcs::to_bytes(&signed).unwrap().len();
++                (count, upstream, ported, signed_len)
++            })
++            .collect::<Vec<_>>();
++
++        for (count, upstream, ported, signed_len) in &sizes {
++            // One byte for the length of the new field plus the entries it holds.
++            assert_eq!(*ported, upstream + 1 + count * vote_bytes);
++            println!(
++                "SNAPPER_BLOCKV2_SIZE stance_votes={count} upstream_bytes={upstream} ported_bytes={ported} signed_bytes={signed_len} vote_bytes={vote_bytes}"
++            );
++        }
++    }
+ }
+diff --git a/consensus/core/src/commit.rs b/consensus/core/src/commit.rs
+index e40f16f4..553596ef 100644
+--- a/consensus/core/src/commit.rs
++++ b/consensus/core/src/commit.rs
+@@ -371,6 +371,12 @@ pub struct CommittedSubDag {
+     pub decided_with_local_blocks: bool,
+     /// Whether rejected transactions in this commit have been recovered from storage.
+     pub recovered_rejected_transactions: bool,
++    /// Snapper decisions reached by this commit. Empty unless the node enabled
++    /// Snapper observation. Nothing in this package reads them to change execution.
++    pub snapper_decisions: Vec<crate::snapper::SnapperCommitDecision>,
++    /// Decisions of the commits before the first one sent again after a restart.
++    /// Set on that first commit only.
++    pub snapper_catch_up: Vec<crate::snapper::SnapperCommitDecision>,
+ 
+     /// Set by CommitFinalizer.
+     ///
+@@ -393,6 +399,8 @@ impl CommittedSubDag {
+             commit_ref,
+             decided_with_local_blocks: true,
+             recovered_rejected_transactions: false,
++            snapper_decisions: Vec::new(),
++            snapper_catch_up: Vec::new(),
+             rejected_transactions_by_block: BTreeMap::new(),
+         }
+     }
+diff --git a/consensus/core/src/commit_finalizer.rs b/consensus/core/src/commit_finalizer.rs
+index a6a4a56f..84ac85d1 100644
+--- a/consensus/core/src/commit_finalizer.rs
++++ b/consensus/core/src/commit_finalizer.rs
+@@ -166,6 +166,11 @@ impl CommitFinalizer {
+                 // Commit metadata and uncommitted blocks can be persisted more lazily because they are recoverable.
+                 // But for simplicity, all unpersisted commits and blocks are flushed to storage.
+                 dag_state.flush();
++                drop(dag_state);
++                // After the flush, so that an observed result is a stored one.
++                for commit in &finalized_commits {
++                    self.transaction_vote_tracker.observe_finalized(commit);
++                }
+             }
+             for commit in finalized_commits {
+                 if let Err(e) = self.commit_sender.send(commit) {
+diff --git a/consensus/core/src/core.rs b/consensus/core/src/core.rs
+index 1fb2eb2a..22837cda 100644
+--- a/consensus/core/src/core.rs
++++ b/consensus/core/src/core.rs
+@@ -1480,11 +1480,7 @@ mod test {
+ 
+         // Now spin up core
+         let (signals, signal_receivers) = CoreSignals::new(context.clone());
+-        let transaction_vote_tracker = TransactionVoteTracker::new(
+-            context.clone(),
+-            Arc::new(NoopBlockVerifier {}),
+-            dag_state.clone(),
+-        );
++        // Reuse the same tracker already shared with CommitObserver.
+         transaction_vote_tracker.recover_blocks_after_round(dag_state.read().gc_round());
+         // Need at least one subscriber to the block broadcast channel.
+         let mut block_receiver = signal_receivers.block_broadcast_receiver();
+@@ -2052,11 +2048,7 @@ mod test {
+ 
+         // Now recover Core and other components.
+         let (signals, signal_receivers) = CoreSignals::new(context.clone());
+-        let transaction_vote_tracker = TransactionVoteTracker::new(
+-            context.clone(),
+-            Arc::new(NoopBlockVerifier {}),
+-            dag_state.clone(),
+-        );
++        // Reuse the same tracker already shared with CommitObserver.
+         transaction_vote_tracker.recover_blocks_after_round(dag_state.read().gc_round());
+         // Need at least one subscriber to the block broadcast channel.
+         let _block_receiver = signal_receivers.block_broadcast_receiver();
+diff --git a/consensus/core/src/evaluation.rs b/consensus/core/src/evaluation.rs
+new file mode 100644
+index 00000000..128ef5b5
+--- /dev/null
++++ b/consensus/core/src/evaluation.rs
+@@ -0,0 +1,1163 @@
++// Copyright (c) Mysten Labs, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Common consensus evaluation harness.
++//!
++//! This module is deliberately protocol-independent.  It measures lifecycle
++//! events that every comparison can expose through the existing consensus API:
++//! submission, block inclusion, and sequencing.  Protocol-specific notions
++//! such as conflict detection and object release/commit are added by adapters
++//! on top of these samples.
++
++use std::{
++    collections::BTreeSet,
++    sync::Arc,
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
++};
++
++use anyhow::{Context as _, Result, anyhow, ensure};
++use consensus_config::{
++    AuthorityIndex, Committee, ConsensusProtocolConfig, NetworkKeyPair, Parameters,
++    ProtocolKeyPair, local_committee_and_keys,
++};
++use consensus_types::block::BlockRef;
++use futures::{StreamExt, future::join_all, stream};
++use mysten_metrics::{RegistryService, monitored_mpsc::UnboundedReceiver};
++use prometheus::Registry;
++use tempfile::TempDir;
++use typed_store::DBMetrics;
++
++use crate::{
++    CommitConsumerArgs, CommittedSubDag, ConsensusAuthority, NetworkType,
++    block::VerifiedBlock,
++    context::Clock,
++    storage::Store,
++    transaction::{BlockStatus, NoopTransactionVerifier, Priority},
++};
++
++use crate::snapper::{
++    SNAPPER_OBJECT_ID_LENGTH, SnapperObjectDecision, SnapperObjectKey,
++    SnapperResolutionObservation, SnapperResolutionPath, SnapperTransactionEnvelope,
++};
++
++#[derive(Clone, Debug)]
++struct CommonEvalTransaction {
++    id: u64,
++    submitter: usize,
++    payload: Vec<u8>,
++}
++
++#[derive(Clone, Debug)]
++struct CommonEvalSample {
++    id: u64,
++    submitter: usize,
++    payload_bytes: usize,
++    submitted_at_ms: u64,
++    included_at_ms: u64,
++    sequenced_at_ms: u64,
++    included_block: BlockRef,
++    included_round: u32,
++    inclusion_latency: Duration,
++    sequencing_after_inclusion: Duration,
++    end_to_end_latency: Duration,
++}
++
++#[derive(Debug)]
++struct CommonEvalReport {
++    samples: Vec<CommonEvalSample>,
++    elapsed: Duration,
++    throughput_tps: f64,
++    unique_inclusion_blocks: usize,
++    inclusion_block_bytes: usize,
++}
++
++impl CommonEvalReport {
++    fn tx_count(&self) -> usize {
++        self.samples.len()
++    }
++
++    fn inclusion_block_bytes_per_tx(&self) -> f64 {
++        if self.samples.is_empty() {
++            return 0.0;
++        }
++        self.inclusion_block_bytes as f64 / self.samples.len() as f64
++    }
++
++    fn inclusion_percentile_ms(&self, percentile: f64) -> f64 {
++        duration_percentile_ms(
++            self.samples.iter().map(|sample| sample.inclusion_latency),
++            percentile,
++        )
++    }
++
++    fn end_to_end_percentile_ms(&self, percentile: f64) -> f64 {
++        duration_percentile_ms(
++            self.samples.iter().map(|sample| sample.end_to_end_latency),
++            percentile,
++        )
++    }
++
++    fn print_summary(&self, label: &str) {
++        println!();
++        println!("=== Common consensus evaluation: {label} ===");
++        println!("transactions={}", self.tx_count());
++        println!("elapsed_ms={:.3}", self.elapsed.as_secs_f64() * 1000.0);
++        println!("throughput_tps={:.3}", self.throughput_tps);
++        println!(
++            "inclusion_latency_ms_p50={:.3}",
++            self.inclusion_percentile_ms(0.50)
++        );
++        println!(
++            "inclusion_latency_ms_p95={:.3}",
++            self.inclusion_percentile_ms(0.95)
++        );
++        println!(
++            "inclusion_latency_ms_p99={:.3}",
++            self.inclusion_percentile_ms(0.99)
++        );
++        println!(
++            "sequencing_latency_ms_p50={:.3}",
++            self.end_to_end_percentile_ms(0.50)
++        );
++        println!(
++            "sequencing_latency_ms_p95={:.3}",
++            self.end_to_end_percentile_ms(0.95)
++        );
++        println!(
++            "sequencing_latency_ms_p99={:.3}",
++            self.end_to_end_percentile_ms(0.99)
++        );
++        println!("unique_inclusion_blocks={}", self.unique_inclusion_blocks);
++        println!("inclusion_block_bytes={}", self.inclusion_block_bytes);
++        println!(
++            "inclusion_block_bytes_per_tx={:.3}",
++            self.inclusion_block_bytes_per_tx()
++        );
++    }
++
++    fn print_csv(&self, label: &str) {
++        println!();
++        println!("# consensus-eval-csv label={label}");
++        println!(
++            "tx_id,submitter,payload_bytes,submitted_at_ms,included_at_ms,sequenced_at_ms,included_round,inclusion_latency_ms,sequencing_after_inclusion_ms,end_to_end_latency_ms"
++        );
++        for sample in &self.samples {
++            println!(
++                "{},{},{},{},{},{},{},{:.3},{:.3},{:.3}",
++                sample.id,
++                sample.submitter,
++                sample.payload_bytes,
++                sample.submitted_at_ms,
++                sample.included_at_ms,
++                sample.sequenced_at_ms,
++                sample.included_round,
++                sample.inclusion_latency.as_secs_f64() * 1000.0,
++                sample.sequencing_after_inclusion.as_secs_f64() * 1000.0,
++                sample.end_to_end_latency.as_secs_f64() * 1000.0,
++            );
++        }
++    }
++}
++
++fn unix_time_ms() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .expect("system clock must be after Unix epoch")
++        .as_millis() as u64
++}
++
++fn duration_percentile_ms(durations: impl IntoIterator<Item = Duration>, percentile: f64) -> f64 {
++    let mut values = durations
++        .into_iter()
++        .map(|duration| duration.as_secs_f64() * 1000.0)
++        .collect::<Vec<_>>();
++
++    if values.is_empty() {
++        return 0.0;
++    }
++
++    values.sort_by(f64::total_cmp);
++    let rank = ((percentile.clamp(0.0, 1.0) * values.len() as f64).ceil() as usize)
++        .saturating_sub(1)
++        .min(values.len() - 1);
++    values[rank]
++}
++
++/// Produces opaque benchmark transactions.  The encoding intentionally has no
++/// Snapper/Mysticeti-FPC/Cuttlefish semantics; protocol adapters will supply
++/// their own payloads for conflict/unlock experiments.
++fn opaque_workload(
++    transaction_count: usize,
++    payload_bytes: usize,
++    authority_count: usize,
++) -> Vec<CommonEvalTransaction> {
++    assert!(
++        payload_bytes >= 16,
++        "evaluation payload must be at least 16 bytes"
++    );
++    assert!(authority_count > 0);
++
++    (0..transaction_count)
++        .map(|index| {
++            let mut payload = vec![0u8; payload_bytes];
++            payload[..8].copy_from_slice(b"CEVAL001");
++            payload[8..16].copy_from_slice(&(index as u64).to_le_bytes());
++
++            // Give equal-sized transactions distinct bodies while keeping the
++            // workload deterministic across systems.
++            for (offset, byte) in payload[16..].iter_mut().enumerate() {
++                *byte = (index as u64).wrapping_mul(31).wrapping_add(offset as u64) as u8;
++            }
++
++            CommonEvalTransaction {
++                id: index as u64,
++                submitter: index % authority_count,
++                payload,
++            }
++        })
++        .collect()
++}
++
++/// Executes the same transaction schedule against any consensus implementation
++/// exposing ConsensusAuthority/TransactionClient.
++///
++/// `max_in_flight` is the closed-loop offered-load control for the initial
++/// harness.  A later load-sweep step will add an open-loop target-TPS scheduler.
++async fn run_common_workload(
++    authorities: &[ConsensusAuthority],
++    transactions: Vec<CommonEvalTransaction>,
++    max_in_flight: usize,
++    per_transaction_timeout: Duration,
++) -> Result<CommonEvalReport> {
++    ensure!(
++        !authorities.is_empty(),
++        "evaluation requires at least one authority"
++    );
++    ensure!(max_in_flight > 0, "max_in_flight must be positive");
++
++    let clients = authorities
++        .iter()
++        .map(ConsensusAuthority::transaction_client)
++        .collect::<Vec<_>>();
++
++    let workload_start = Instant::now();
++
++    let results = stream::iter(transactions.into_iter().map(|transaction| {
++        let client = clients[transaction.submitter].clone();
++
++        async move {
++            let payload_bytes = transaction.payload.len();
++            let submitted_at = Instant::now();
++            let submitted_at_ms = unix_time_ms();
++
++            let submit_result = tokio::time::timeout(
++                per_transaction_timeout,
++                client.submit(vec![transaction.payload], Priority::Normal),
++            )
++            .await
++            .with_context(|| {
++                format!(
++                    "timed out waiting for transaction {} to be included",
++                    transaction.id
++                )
++            })?;
++
++            let (included_block, transaction_indices, status_receiver) = submit_result
++                .with_context(|| format!("failed to submit transaction {}", transaction.id))?;
++
++            ensure!(
++                transaction_indices.len() == 1,
++                "transaction {} expected one transaction index, got {:?}",
++                transaction.id,
++                transaction_indices
++            );
++
++            let included_at = Instant::now();
++            let included_at_ms = unix_time_ms();
++
++            let status = tokio::time::timeout(per_transaction_timeout, status_receiver)
++                .await
++                .with_context(|| {
++                    format!(
++                        "timed out waiting for transaction {} block {} to be sequenced",
++                        transaction.id, included_block
++                    )
++                })?
++                .with_context(|| {
++                    format!(
++                        "status channel closed for transaction {} block {}",
++                        transaction.id, included_block
++                    )
++                })?;
++
++            match status {
++                BlockStatus::Sequenced(block_ref) => {
++                    ensure!(
++                        block_ref == included_block,
++                        "transaction {} was included in {} but sequenced status named {}",
++                        transaction.id,
++                        included_block,
++                        block_ref
++                    );
++                }
++                BlockStatus::GarbageCollected(block_ref) => {
++                    return Err(anyhow!(
++                        "transaction {} inclusion block {} was garbage collected",
++                        transaction.id,
++                        block_ref
++                    ));
++                }
++            }
++
++            let sequenced_at = Instant::now();
++            let sequenced_at_ms = unix_time_ms();
++
++            Ok::<_, anyhow::Error>(CommonEvalSample {
++                id: transaction.id,
++                submitter: transaction.submitter,
++                payload_bytes,
++                submitted_at_ms,
++                included_at_ms,
++                sequenced_at_ms,
++                included_block,
++                included_round: included_block.round,
++                inclusion_latency: included_at.duration_since(submitted_at),
++                sequencing_after_inclusion: sequenced_at.duration_since(included_at),
++                end_to_end_latency: sequenced_at.duration_since(submitted_at),
++            })
++        }
++    }))
++    .buffer_unordered(max_in_flight)
++    .collect::<Vec<_>>()
++    .await;
++
++    let workload_elapsed = workload_start.elapsed();
++
++    let mut samples = Vec::with_capacity(results.len());
++    for result in results {
++        samples.push(result?);
++    }
++    samples.sort_by_key(|sample| sample.id);
++
++    // Recover payload sizes from the deterministic workload header contract.
++    // All payloads in the common smoke workload have equal size.  Protocol
++    // adapters will populate this field directly when they add custom payloads.
++    //
++    // The initial harness only uses this field for CSV readability; block-byte
++    // accounting below is taken from the actual serialized blocks.
++    let mut unique_blocks = BTreeSet::new();
++    for sample in &samples {
++        unique_blocks.insert((sample.submitter, sample.included_block));
++    }
++
++    let mut inclusion_block_bytes = 0usize;
++    for (submitter, block_ref) in unique_blocks.iter().copied() {
++        let store = authorities[submitter].store();
++        let mut blocks = store
++            .read_blocks(&[block_ref])
++            .with_context(|| format!("failed reading inclusion block {block_ref}"))?;
++        let block: VerifiedBlock = blocks
++            .pop()
++            .flatten()
++            .with_context(|| format!("missing inclusion block {block_ref} from store"))?;
++        inclusion_block_bytes += block.serialized().len();
++    }
++
++    let throughput_tps = if workload_elapsed.is_zero() {
++        0.0
++    } else {
++        samples.len() as f64 / workload_elapsed.as_secs_f64()
++    };
++
++    Ok(CommonEvalReport {
++        samples,
++        elapsed: workload_elapsed,
++        throughput_tps,
++        unique_inclusion_blocks: unique_blocks.len(),
++        inclusion_block_bytes,
++    })
++}
++
++#[test]
++fn consensus_eval_percentile_helper() {
++    let durations = [1, 2, 3, 4, 100]
++        .into_iter()
++        .map(Duration::from_millis)
++        .collect::<Vec<_>>();
++
++    assert_eq!(duration_percentile_ms(durations.clone(), 0.50), 3.0);
++    assert_eq!(duration_percentile_ms(durations.clone(), 0.95), 100.0);
++    assert_eq!(duration_percentile_ms(durations, 0.99), 100.0);
++}
++
++/// Protocol-independent live smoke test.
++///
++/// It intentionally uses opaque payloads and therefore does not exercise any
++/// Snapper-specific code.  Its job is to validate that the exact same workload
++/// runner can later be reused by Snapper, Mysticeti-FPC, and Cuttlefish
++/// adapters.
++#[tokio::test(flavor = "current_thread")]
++#[ignore = "starts a live four-validator consensus network"]
++async fn consensus_eval_common_smoke() {
++    telemetry_subscribers::init_for_testing();
++    let db_registry = Registry::new();
++    DBMetrics::init(RegistryService::new(db_registry));
++
++    const AUTHORITIES: usize = 4;
++    const TRANSACTIONS: usize = 64;
++    const PAYLOAD_BYTES: usize = 256;
++    const MAX_IN_FLIGHT: usize = 16;
++
++    let (committee, keypairs) = local_committee_and_keys(0, vec![1; AUTHORITIES]);
++    let protocol_config = ConsensusProtocolConfig::for_testing();
++
++    let temp_dirs = (0..AUTHORITIES)
++        .map(|_| TempDir::new().unwrap())
++        .collect::<Vec<_>>();
++
++    let mut authorities = Vec::with_capacity(AUTHORITIES);
++    let mut _commit_receivers = Vec::with_capacity(AUTHORITIES);
++
++    for (index, _) in committee.authorities() {
++        let (authority, commit_receiver) = make_eval_authority(
++            index,
++            &temp_dirs[index.value()],
++            committee.clone(),
++            keypairs.clone(),
++            protocol_config.clone(),
++        )
++        .await;
++        authorities.push(authority);
++        _commit_receivers.push(commit_receiver);
++    }
++
++    let transactions = opaque_workload(TRANSACTIONS, PAYLOAD_BYTES, AUTHORITIES);
++    let report = run_common_workload(
++        &authorities,
++        transactions,
++        MAX_IN_FLIGHT,
++        Duration::from_secs(30),
++    )
++    .await
++    .expect("common consensus evaluation workload should complete");
++
++    ensure_report_is_sane(&report, TRANSACTIONS);
++    report.print_summary("common-smoke");
++    report.print_csv("common-smoke");
++
++    for authority in authorities {
++        authority.stop().await;
++    }
++}
++
++/// Snapper-specific comparison adapter.
++///
++/// The common comparison starts at the client boundary: the timestamp is taken
++/// immediately before submitting a second transaction that conflicts with one
++/// already included in the DAG. Future Mysticeti-FPC and Cuttlefish adapters
++/// must use the same start point.
++#[tokio::test(flavor = "current_thread")]
++#[ignore = "starts a live four-validator Snapper conflict workload"]
++async fn snapper_eval_conflict_smoke() {
++    telemetry_subscribers::init_for_testing();
++    let db_registry = Registry::new();
++    DBMetrics::init(RegistryService::new(db_registry));
++
++    const AUTHORITIES: usize = 4;
++    let (committee, keypairs) = local_committee_and_keys(0, vec![1; AUTHORITIES]);
++    let protocol_config = ConsensusProtocolConfig::for_testing();
++    assert!(protocol_config.transaction_voting_enabled());
++
++    let temp_dirs = (0..AUTHORITIES)
++        .map(|_| TempDir::new().unwrap())
++        .collect::<Vec<_>>();
++
++    let mut authorities = Vec::with_capacity(AUTHORITIES);
++    let mut _commit_receivers = Vec::with_capacity(AUTHORITIES);
++
++    for (index, _) in committee.authorities() {
++        let (authority, commit_receiver) = make_eval_authority(
++            index,
++            &temp_dirs[index.value()],
++            committee.clone(),
++            keypairs.clone(),
++            protocol_config.clone(),
++        )
++        .await;
++        authorities.push(authority);
++        _commit_receivers.push(commit_receiver);
++    }
++
++    let object = SnapperObjectKey {
++        object_id: [0x5B; SNAPPER_OBJECT_ID_LENGTH],
++        version: 0,
++    };
++
++    // tx0 is already in the DAG when tx1, which conflicts on the same object
++    // version, is injected through a different validator.
++    let first_bytes = SnapperTransactionEnvelope::new(vec![object], vec![0xA1; 256]).encode();
++    let first_id = SnapperTransactionEnvelope::transaction_id(&first_bytes);
++    let (first_block, _, _first_status) = authorities[0]
++        .transaction_client()
++        .submit(vec![first_bytes], Priority::Normal)
++        .await
++        .expect("first Snapper transaction should be included");
++
++    let conflict_injected_at_ms = unix_time_ms();
++
++    let second_bytes = SnapperTransactionEnvelope::new(vec![object], vec![0xB2; 256]).encode();
++    let second_id = SnapperTransactionEnvelope::transaction_id(&second_bytes);
++    let (second_block, _, _second_status) = authorities[1]
++        .transaction_client()
++        .submit(vec![second_bytes], Priority::Normal)
++        .await
++        .expect("conflicting Snapper transaction should be included");
++
++    let conflict_included_at_ms = unix_time_ms();
++
++    let observations =
++        wait_for_snapper_resolutions(&authorities, object, Duration::from_secs(30)).await;
++
++    let expected_decision = observations[0].decision;
++    assert!(
++        observations
++            .iter()
++            .all(|observation| observation.decision == expected_decision),
++        "Snapper validators disagreed on object resolution: {observations:#?}"
++    );
++
++    assert!(
++        observations
++            .iter()
++            .all(|observation| observation.timestamp_ms >= conflict_injected_at_ms),
++        "a Snapper resolution was recorded before conflict injection: {observations:#?}"
++    );
++
++    println!();
++    println!("=== Snapper conflict adapter ===");
++    println!("first_tx={first_id:?}");
++    println!("conflicting_tx={second_id:?}");
++    println!("first_included_round={}", first_block.round);
++    println!("conflict_injected_at_ms={conflict_injected_at_ms}");
++    println!("conflict_included_round={}", second_block.round);
++    println!("conflict_included_at_ms={conflict_included_at_ms}");
++    println!("decision={expected_decision:?}");
++    println!();
++    println!(
++        "authority,resolution_path,resolution_round,rounds_from_conflict_inclusion,resolution_at_ms,inject_to_resolution_ms,inclusion_to_resolution_ms"
++    );
++
++    for (authority, observation) in observations.iter().enumerate() {
++        let inject_latency_ms = observation
++            .timestamp_ms
++            .saturating_sub(conflict_injected_at_ms);
++        let inclusion_latency_ms = observation
++            .timestamp_ms
++            .saturating_sub(conflict_included_at_ms);
++        let round_latency = observation.round.saturating_sub(second_block.round);
++
++        println!(
++            "{authority},{:?},{},{},{},{},{}",
++            observation.path,
++            observation.round,
++            round_latency,
++            observation.timestamp_ms,
++            inject_latency_ms,
++            inclusion_latency_ms,
++        );
++    }
++
++    for authority in authorities {
++        authority.stop().await;
++    }
++}
++
++async fn wait_for_snapper_resolutions(
++    authorities: &[ConsensusAuthority],
++    object: SnapperObjectKey,
++    max_wait: Duration,
++) -> Vec<SnapperResolutionObservation> {
++    let deadline = Instant::now() + max_wait;
++
++    loop {
++        let observations = authorities
++            .iter()
++            .map(|authority| authority.snapper_resolution_observation(&object))
++            .collect::<Vec<_>>();
++
++        if observations.iter().all(Option::is_some) {
++            return observations.into_iter().map(Option::unwrap).collect();
++        }
++
++        assert!(
++            Instant::now() < deadline,
++            "timed out waiting for Snapper resolution of {object:?}; current={observations:?}"
++        );
++
++        tokio::time::sleep(Duration::from_millis(5)).await;
++    }
++}
++
++/// Controlled live Snapper split experiment.
++///
++/// `SNAPPER_SPLIT=3-1` gives the threshold/univalent case at n=4: one
++/// candidate is initially injected at three validators and the other at one.
++/// `SNAPPER_SPLIT=2-2` gives the bivalent case.
++///
++/// We intentionally do not use 4-0 as a main unlocking data point: with no
++/// conflicting supporter it is essentially the uncontended case rather than
++/// an unlocking experiment.
++#[tokio::test(flavor = "current_thread")]
++#[ignore = "evaluation-only controlled Snapper split experiment"]
++async fn snapper_vote_split_smoke() {
++    telemetry_subscribers::init_for_testing();
++    let db_registry = Registry::new();
++    DBMetrics::init(RegistryService::new(db_registry));
++
++    const AUTHORITIES: usize = 4;
++
++    let split = std::env::var("SNAPPER_SPLIT").unwrap_or_else(|_| "2-2".to_string());
++    let (split_a, split_b) = match split.as_str() {
++        "3-1" => (3usize, 1usize),
++        "2-2" => (2usize, 2usize),
++        other => {
++            panic!("unsupported SNAPPER_SPLIT={other}; use 3-1 or 2-2 for the unlocking experiment")
++        }
++    };
++
++    let (committee, keypairs) = local_committee_and_keys(0, vec![1; AUTHORITIES]);
++    let protocol_config = ConsensusProtocolConfig::for_testing();
++    assert!(protocol_config.transaction_voting_enabled());
++
++    let temp_dirs = (0..AUTHORITIES)
++        .map(|_| TempDir::new().unwrap())
++        .collect::<Vec<_>>();
++
++    let mut authorities = Vec::with_capacity(AUTHORITIES);
++    let mut _commit_receivers = Vec::with_capacity(AUTHORITIES);
++
++    for (index, _) in committee.authorities() {
++        let (authority, commit_receiver) = make_eval_authority(
++            index,
++            &temp_dirs[index.value()],
++            committee.clone(),
++            keypairs.clone(),
++            protocol_config.clone(),
++        )
++        .await;
++        authorities.push(authority);
++        _commit_receivers.push(commit_receiver);
++    }
++
++    let object = SnapperObjectKey {
++        object_id: [0x6C; SNAPPER_OBJECT_ID_LENGTH],
++        version: 0,
++    };
++
++    let tx_a_bytes = SnapperTransactionEnvelope::new(vec![object], vec![0xA5; 256]).encode();
++    let tx_b_bytes = SnapperTransactionEnvelope::new(vec![object], vec![0xB6; 256]).encode();
++
++    let tx_a = SnapperTransactionEnvelope::transaction_id(&tx_a_bytes);
++    let tx_b = SnapperTransactionEnvelope::transaction_id(&tx_b_bytes);
++
++    let conflict_injected_at_ms = unix_time_ms();
++
++    let submissions = (0..AUTHORITIES).map(|authority_index| {
++        let client = authorities[authority_index].transaction_client();
++        let bytes = if authority_index < split_a {
++            tx_a_bytes.clone()
++        } else {
++            tx_b_bytes.clone()
++        };
++
++        async move {
++            client
++                .submit(vec![bytes], Priority::Normal)
++                .await
++                .expect("split transaction should be included")
++                .0
++        }
++    });
++
++    let included_blocks = join_all(submissions).await;
++    let min_included_round = included_blocks
++        .iter()
++        .map(|block| block.round)
++        .min()
++        .unwrap();
++    let max_included_round = included_blocks
++        .iter()
++        .map(|block| block.round)
++        .max()
++        .unwrap();
++
++    let observations =
++        wait_for_snapper_resolutions(&authorities, object, Duration::from_secs(30)).await;
++
++    let decision = observations[0].decision;
++    assert!(
++        observations
++            .iter()
++            .all(|observation| observation.decision == decision),
++        "validators disagreed on Snapper decision: {observations:#?}"
++    );
++
++    let fast_count = observations
++        .iter()
++        .filter(|observation| observation.path == SnapperResolutionPath::Fast)
++        .count();
++    let anchor_count = observations
++        .iter()
++        .filter(|observation| observation.path == SnapperResolutionPath::CommittedAnchor)
++        .count();
++
++    let decision_commit_a = usize::from(decision == SnapperObjectDecision::Commit(tx_a));
++    let decision_commit_b = usize::from(decision == SnapperObjectDecision::Commit(tx_b));
++    let decision_release = usize::from(decision == SnapperObjectDecision::Release);
++
++    assert_eq!(
++        decision_commit_a + decision_commit_b + decision_release,
++        1,
++        "unexpected Snapper decision {decision:?}"
++    );
++
++    let min_resolution_round = observations
++        .iter()
++        .map(|observation| observation.round)
++        .min()
++        .unwrap();
++    let max_resolution_round = observations
++        .iter()
++        .map(|observation| observation.round)
++        .max()
++        .unwrap();
++    let resolution_at_ms = observations
++        .iter()
++        .map(|observation| observation.timestamp_ms)
++        .max()
++        .unwrap();
++
++    let conflict_to_resolution_ms = resolution_at_ms.saturating_sub(conflict_injected_at_ms);
++
++    println!();
++    println!("=== Snapper vote split ===");
++    println!("split_a={split_a}");
++    println!("split_b={split_b}");
++    println!("min_included_round={min_included_round}");
++    println!("max_included_round={max_included_round}");
++    println!("decision_commit_a={decision_commit_a}");
++    println!("decision_commit_b={decision_commit_b}");
++    println!("decision_release={decision_release}");
++    println!("fast_count={fast_count}");
++    println!("anchor_count={anchor_count}");
++    println!("min_resolution_round={min_resolution_round}");
++    println!("max_resolution_round={max_resolution_round}");
++    println!("conflict_to_resolution_ms={conflict_to_resolution_ms}");
++    println!();
++
++    for authority in authorities {
++        authority.stop().await;
++    }
++}
++
++/// Step 7A: mechanism-level parallel-certification benchmark for one
++/// uncontested mixed transaction. Certification and ordering both advance from
++/// the same live Mysticeti DAG; the mixed transaction is forbidden from the
++/// consensusless fast-finalization route.
++#[tokio::test(flavor = "current_thread")]
++#[ignore = "starts a live four-validator parallel-certification benchmark"]
++async fn snapper_parallel_certification_smoke() {
++    telemetry_subscribers::init_for_testing();
++    let db_registry = Registry::new();
++    DBMetrics::init(RegistryService::new(db_registry));
++
++    const AUTHORITIES: usize = 4;
++    let (committee, keypairs) = local_committee_and_keys(0, vec![1; AUTHORITIES]);
++    let protocol_config = ConsensusProtocolConfig::for_testing();
++    assert!(protocol_config.transaction_voting_enabled());
++
++    let temp_dirs = (0..AUTHORITIES)
++        .map(|_| TempDir::new().unwrap())
++        .collect::<Vec<_>>();
++    let mut authorities = Vec::with_capacity(AUTHORITIES);
++    let mut _commit_receivers = Vec::with_capacity(AUTHORITIES);
++
++    for (index, _) in committee.authorities() {
++        let (authority, commit_receiver) = make_eval_authority(
++            index,
++            &temp_dirs[index.value()],
++            committee.clone(),
++            keypairs.clone(),
++            protocol_config.clone(),
++        )
++        .await;
++        authorities.push(authority);
++        _commit_receivers.push(commit_receiver);
++    }
++
++    let object = SnapperObjectKey {
++        object_id: [0x71; SNAPPER_OBJECT_ID_LENGTH],
++        version: 0,
++    };
++    let bytes = SnapperTransactionEnvelope::new_mixed(vec![object], vec![0x72; 256]).encode();
++    let tx = SnapperTransactionEnvelope::transaction_id(&bytes);
++
++    let submitted_at_ms = unix_time_ms();
++    let (included_block, indices, status_receiver) = authorities[0]
++        .transaction_client()
++        .submit(vec![bytes], Priority::Normal)
++        .await
++        .expect("mixed Snapper transaction should be included");
++    assert_eq!(indices.len(), 1);
++    let included_at_ms = unix_time_ms();
++
++    let cert_future = async {
++        let deadline = Instant::now() + Duration::from_secs(30);
++        loop {
++            if authorities
++                .iter()
++                .any(|authority| authority.snapper_has_transaction_certificate(tx))
++            {
++                break unix_time_ms();
++            }
++            assert!(
++                Instant::now() < deadline,
++                "timed out waiting for certificate"
++            );
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++    };
++
++    let order_future = async {
++        let status = tokio::time::timeout(Duration::from_secs(30), status_receiver)
++            .await
++            .expect("timed out waiting for sequencing")
++            .expect("status channel closed");
++        match status {
++            BlockStatus::Sequenced(block_ref) => assert_eq!(block_ref, included_block),
++            BlockStatus::GarbageCollected(block_ref) => {
++                panic!("mixed transaction inclusion block was GCed: {block_ref}")
++            }
++        }
++        unix_time_ms()
++    };
++
++    let (certificate_seen_at_ms, ordered_at_ms) = tokio::join!(cert_future, order_future);
++
++    let observations =
++        wait_for_snapper_resolutions(&authorities, object, Duration::from_secs(30)).await;
++
++    assert!(
++        observations.iter().all(|o| {
++            o.decision == SnapperObjectDecision::Commit(tx)
++                && o.path == SnapperResolutionPath::CommittedAnchor
++        }),
++        "mixed tx must finalize only from a committed anchor: {observations:#?}"
++    );
++
++    let finalized_at_ms = observations.iter().map(|o| o.timestamp_ms).max().unwrap();
++    let finalization_round = observations.iter().map(|o| o.round).max().unwrap();
++
++    assert!(certificate_seen_at_ms <= finalized_at_ms);
++    assert!(ordered_at_ms <= finalized_at_ms);
++
++    println!();
++    println!("=== Snapper Step 7A: parallel certification ===");
++    println!("protocol=snapper");
++    println!("transaction_kind=mixed");
++    println!("submitted_at_ms={submitted_at_ms}");
++    println!("included_at_ms={included_at_ms}");
++    println!("certificate_seen_at_ms={certificate_seen_at_ms}");
++    println!("ordered_at_ms={ordered_at_ms}");
++    println!("finalized_at_ms={finalized_at_ms}");
++    println!("included_round={}", included_block.round);
++    println!("finalization_round={finalization_round}");
++    println!(
++        "submit_to_inclusion_ms={}",
++        included_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "submit_to_certificate_ms={}",
++        certificate_seen_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "submit_to_order_ms={}",
++        ordered_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "submit_to_finalize_ms={}",
++        finalized_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "certificate_order_delta_ms={}",
++        certificate_seen_at_ms.abs_diff(ordered_at_ms)
++    );
++    println!(
++        "finalize_after_both_ms={}",
++        finalized_at_ms.saturating_sub(certificate_seen_at_ms.max(ordered_at_ms))
++    );
++    println!();
++
++    for authority in authorities {
++        authority.stop().await;
++    }
++}
++
++/// Step 7B: sequential certify-then-order control.
++///
++/// The same live four-validator Mysticeti network is used as in Step 7A.
++/// First, a Snapper transaction is injected only to drive the certification
++/// mechanism. The ordering phase is deliberately not admitted until a
++/// transaction certificate is observed. At that point an opaque ordering
++/// marker of the same serialized size is submitted to Mysticeti and we wait
++/// for that marker's inclusion block to be sequenced.
++///
++/// The marker is an evaluation device: it represents the point at which a
++/// certify-then-order design would admit the now-certified mixed transaction
++/// to consensus. We therefore compare "both prerequisites ready":
++///   Step 7A: max(certificate, ordering)
++///   Step 7B: certificate, then ordering.
++///
++/// This is a controlled mechanism comparison, not an implementation of the
++/// historical Sui Quorum Driver.
++#[tokio::test(flavor = "current_thread")]
++#[ignore = "starts a live four-validator sequential certify-then-order benchmark"]
++async fn snapper_sequential_certify_then_order_smoke() {
++    telemetry_subscribers::init_for_testing();
++    let db_registry = Registry::new();
++    DBMetrics::init(RegistryService::new(db_registry));
++
++    const AUTHORITIES: usize = 4;
++
++    let (committee, keypairs) = local_committee_and_keys(0, vec![1; AUTHORITIES]);
++
++    let protocol_config = ConsensusProtocolConfig::for_testing();
++    assert!(protocol_config.transaction_voting_enabled());
++
++    let temp_dirs = (0..AUTHORITIES)
++        .map(|_| TempDir::new().unwrap())
++        .collect::<Vec<_>>();
++
++    let mut authorities = Vec::with_capacity(AUTHORITIES);
++    let mut _commit_receivers = Vec::with_capacity(AUTHORITIES);
++
++    for (index, _) in committee.authorities() {
++        let (authority, commit_receiver) = make_eval_authority(
++            index,
++            &temp_dirs[index.value()],
++            committee.clone(),
++            keypairs.clone(),
++            protocol_config.clone(),
++        )
++        .await;
++
++        authorities.push(authority);
++        _commit_receivers.push(commit_receiver);
++    }
++
++    let object = SnapperObjectKey {
++        object_id: [0x81; SNAPPER_OBJECT_ID_LENGTH],
++        version: 0,
++    };
++
++    let certification_bytes =
++        SnapperTransactionEnvelope::new_mixed(vec![object], vec![0x82; 256]).encode();
++
++    let tx = SnapperTransactionEnvelope::transaction_id(&certification_bytes);
++
++    let serialized_tx_bytes = certification_bytes.len();
++
++    let submitted_at_ms = unix_time_ms();
++
++    let (certification_included_block, certification_indices, _certification_status_receiver) =
++        authorities[0]
++            .transaction_client()
++            .submit(vec![certification_bytes], Priority::Normal)
++            .await
++            .expect("certification carrier should be included");
++
++    assert_eq!(certification_indices.len(), 1);
++
++    let certification_included_at_ms = unix_time_ms();
++
++    let certificate_deadline = Instant::now() + Duration::from_secs(30);
++
++    let certificate_seen_at_ms = loop {
++        if authorities
++            .iter()
++            .any(|authority| authority.snapper_has_transaction_certificate(tx))
++        {
++            break unix_time_ms();
++        }
++
++        assert!(
++            Instant::now() < certificate_deadline,
++            "timed out waiting for sequential-control certificate"
++        );
++
++        tokio::time::sleep(Duration::from_millis(1)).await;
++    };
++
++    let ordering_admitted_at_ms = unix_time_ms();
++
++    assert!(
++        ordering_admitted_at_ms >= certificate_seen_at_ms,
++        "ordering was admitted before certification completed"
++    );
++
++    let mut ordering_marker = vec![0x83; serialized_tx_bytes.max(16)];
++    ordering_marker[..8].copy_from_slice(b"SEQORD01");
++
++    let (ordering_included_block, ordering_indices, ordering_status_receiver) = authorities[0]
++        .transaction_client()
++        .submit(vec![ordering_marker], Priority::Normal)
++        .await
++        .expect("ordering marker should be included");
++
++    assert_eq!(ordering_indices.len(), 1);
++
++    let ordering_included_at_ms = unix_time_ms();
++
++    let status = tokio::time::timeout(Duration::from_secs(30), ordering_status_receiver)
++        .await
++        .expect("timed out waiting for sequential ordering marker")
++        .expect("ordering marker status channel closed");
++
++    match status {
++        BlockStatus::Sequenced(block_ref) => {
++            assert_eq!(
++                block_ref, ordering_included_block,
++                "sequenced block differs from ordering-marker inclusion block"
++            );
++        }
++        BlockStatus::GarbageCollected(block_ref) => {
++            panic!("sequential ordering-marker inclusion block was garbage collected: {block_ref}");
++        }
++    }
++
++    let ordered_at_ms = unix_time_ms();
++    let both_ready_at_ms = ordered_at_ms;
++
++    assert!(
++        certificate_seen_at_ms <= ordering_admitted_at_ms
++            && ordering_admitted_at_ms <= ordering_included_at_ms
++            && ordering_included_at_ms <= ordered_at_ms,
++        "sequential phase timestamps are out of order"
++    );
++
++    println!();
++    println!("=== Snapper Step 7B: sequential certify-then-order control ===");
++    println!("protocol=sequential-control");
++    println!("transaction_kind=mixed");
++    println!("ordering_gate=after_certificate");
++    println!("ordering_marker_bytes={}", serialized_tx_bytes);
++    println!("submitted_at_ms={submitted_at_ms}");
++    println!("certification_included_at_ms={certification_included_at_ms}");
++    println!("certificate_seen_at_ms={certificate_seen_at_ms}");
++    println!("ordering_admitted_at_ms={ordering_admitted_at_ms}");
++    println!("ordering_included_at_ms={ordering_included_at_ms}");
++    println!("ordered_at_ms={ordered_at_ms}");
++    println!("both_ready_at_ms={both_ready_at_ms}");
++    println!(
++        "certification_included_round={}",
++        certification_included_block.round
++    );
++    println!("ordering_included_round={}", ordering_included_block.round);
++    println!(
++        "submit_to_certification_inclusion_ms={}",
++        certification_included_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "submit_to_certificate_ms={}",
++        certificate_seen_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!(
++        "certification_inclusion_to_certificate_ms={}",
++        certificate_seen_at_ms.saturating_sub(certification_included_at_ms)
++    );
++    println!(
++        "certificate_to_ordering_admission_ms={}",
++        ordering_admitted_at_ms.saturating_sub(certificate_seen_at_ms)
++    );
++    println!(
++        "certificate_to_ordering_inclusion_ms={}",
++        ordering_included_at_ms.saturating_sub(certificate_seen_at_ms)
++    );
++    println!(
++        "certificate_to_order_ms={}",
++        ordered_at_ms.saturating_sub(certificate_seen_at_ms)
++    );
++    println!(
++        "ordering_admission_to_inclusion_ms={}",
++        ordering_included_at_ms.saturating_sub(ordering_admitted_at_ms)
++    );
++    println!(
++        "ordering_admission_to_order_ms={}",
++        ordered_at_ms.saturating_sub(ordering_admitted_at_ms)
++    );
++    println!(
++        "submit_to_both_ready_ms={}",
++        both_ready_at_ms.saturating_sub(submitted_at_ms)
++    );
++    println!();
++
++    for authority in authorities {
++        authority.stop().await;
++    }
++}
++
++fn ensure_report_is_sane(report: &CommonEvalReport, expected_transactions: usize) {
++    assert_eq!(report.tx_count(), expected_transactions);
++    assert!(report.throughput_tps.is_finite());
++    assert!(report.throughput_tps > 0.0);
++    assert!(report.unique_inclusion_blocks > 0);
++    assert!(report.inclusion_block_bytes > 0);
++    assert!(
++        report
++            .samples
++            .iter()
++            .all(|sample| sample.included_round > 0)
++    );
++}
++
++async fn make_eval_authority(
++    index: AuthorityIndex,
++    db_dir: &TempDir,
++    committee: Committee,
++    keypairs: Vec<(NetworkKeyPair, ProtocolKeyPair)>,
++    protocol_config: ConsensusProtocolConfig,
++) -> (ConsensusAuthority, UnboundedReceiver<CommittedSubDag>) {
++    let registry = Registry::new();
++    let parameters = Parameters {
++        db_path: db_dir.path().to_path_buf(),
++        dag_state_cached_rounds: 5,
++        commit_sync_parallel_fetches: 2,
++        commit_sync_batch_size: 3,
++        sync_last_known_own_block_timeout: Duration::from_millis(2_000),
++        ..Default::default()
++    };
++
++    let protocol_keypair = keypairs[index].1.clone();
++    let network_keypair = keypairs[index].0.clone();
++    let (commit_consumer, commit_receiver) = CommitConsumerArgs::new(0, 0);
++
++    let authority = ConsensusAuthority::start(
++        NetworkType::Tonic,
++        0,
++        committee,
++        parameters,
++        protocol_config,
++        Some(protocol_keypair),
++        network_keypair,
++        Arc::new(Clock::default()),
++        Arc::new(NoopTransactionVerifier {}),
++        None,
++        commit_consumer,
++        registry,
++        0,
++        None,
++    )
++    .await;
++
++    (authority, commit_receiver)
++}
+diff --git a/consensus/core/src/proposer.rs b/consensus/core/src/proposer.rs
+index 3a42e82c..ad13f83a 100644
+--- a/consensus/core/src/proposer.rs
++++ b/consensus/core/src/proposer.rs
+@@ -555,7 +555,8 @@ impl Proposer for ValidatorProposer {
+             .write()
+             .take_commit_votes(MAX_COMMIT_VOTES_PER_BLOCK);
+ 
+-        let (transaction_votes, transaction_votes_cutoff_round) =
++        // BlockV3 has no field for Snapper stances, so they are lost under v3.
++        let (transaction_votes, transaction_votes_cutoff_round, snapper_object_stance_votes) =
+             if self.context.protocol_config.transaction_voting_enabled() {
+                 let (new_causal_history, mut cutoff_round) = {
+                     let mut dag_state = self.dag_state.write();
+@@ -569,6 +570,16 @@ impl Proposer for ValidatorProposer {
+                         .collect();
+                     (new_causal_history, cutoff_round)
+                 };
++                let snapper_object_stance_votes =
++                    self.transaction_vote_tracker.get_snapper_stance_votes(
++                        clock_round,
++                        &ancestors
++                            .iter()
++                            .map(|ancestor| ancestor.reference())
++                            .collect::<Vec<_>>(),
++                        &new_causal_history,
++                        &transactions,
++                    );
+                 let vote_targets = new_causal_history
+                     .into_iter()
+                     .filter(|block_ref| block_ref.round > cutoff_round)
+@@ -599,9 +610,9 @@ impl Proposer for ValidatorProposer {
+                             .map(|votes| votes.rejects.len())
+                             .sum::<usize>() as f64,
+                     );
+-                (transaction_votes, cutoff_round)
++                (transaction_votes, cutoff_round, snapper_object_stance_votes)
+             } else {
+-                (vec![], self.dag_state.read().gc_round())
++                (vec![], self.dag_state.read().gc_round(), vec![])
+             };
+ 
+         // Create the block.
+@@ -627,6 +638,7 @@ impl Proposer for ValidatorProposer {
+                 ancestors.iter().map(|b| b.reference()).collect(),
+                 transactions,
+                 transaction_votes,
++                snapper_object_stance_votes,
+                 commit_votes,
+                 vec![],
+             ))
+diff --git a/consensus/core/src/snapper.rs b/consensus/core/src/snapper.rs
+new file mode 100644
+index 00000000..d0e8c812
+--- /dev/null
++++ b/consensus/core/src/snapper.rs
+@@ -0,0 +1,800 @@
++// Copyright (c) Mysten Labs, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use consensus_config::{AuthorityIndex, DIGEST_LENGTH, DefaultHashFunction};
++use fastcrypto::hash::HashFunction;
++use serde::{Deserialize, Serialize};
++use thiserror::Error;
++
++/// Length of a Sui object identifier.
++pub const SNAPPER_OBJECT_ID_LENGTH: usize = 32;
++
++/// Marker used to distinguish evaluation transactions carrying Snapper metadata
++/// from ordinary opaque consensus transactions.
++const SNAPPER_TRANSACTION_MAGIC: [u8; 8] = *b"SNAP3F1\0";
++
++/// An owned-object version tracked by Snapper.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
++pub struct SnapperObjectKey {
++    pub object_id: [u8; SNAPPER_OBJECT_ID_LENGTH],
++    pub version: u64,
++}
++
++/// Stable identifier for a transaction, computed from the transaction bytes.
++///
++/// We cannot identify a transaction by the block that introduces it because a
++/// block may carry both the transaction and the stance ACKing that transaction;
++/// using the block digest would create a circular dependency.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
++pub struct SnapperTransactionId(pub [u8; DIGEST_LENGTH]);
++
++impl SnapperTransactionId {
++    pub fn from_transaction_bytes(data: &[u8]) -> Self {
++        let mut hasher = DefaultHashFunction::new();
++        hasher.update(data);
++        Self(hasher.finalize().into())
++    }
++}
++
++/// Experimental transaction envelope used by the Snapper evaluation.
++///
++/// Normal Sui transactions remain opaque to `consensus-core`. Evaluation
++/// transactions carry only the owned-object metadata needed by the Snapper
++/// unlocking layer.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct SnapperTransactionEnvelope {
++    magic: [u8; 8],
++    pub owned_inputs: Vec<SnapperObjectKey>,
++    /// Evaluation-only transaction kind. Mixed transactions also touch
++    /// shared state and may finalize only from a committed anchor.
++    pub requires_consensus: bool,
++    pub payload: Vec<u8>,
++}
++
++impl SnapperTransactionEnvelope {
++    pub fn new(owned_inputs: Vec<SnapperObjectKey>, payload: Vec<u8>) -> Self {
++        Self {
++            magic: SNAPPER_TRANSACTION_MAGIC,
++            owned_inputs,
++            requires_consensus: false,
++            payload,
++        }
++    }
++
++    /// Evaluation constructor for a transaction with owned inputs that also
++    /// touches shared state and therefore requires Mysticeti ordering.
++    pub fn new_mixed(owned_inputs: Vec<SnapperObjectKey>, payload: Vec<u8>) -> Self {
++        Self {
++            magic: SNAPPER_TRANSACTION_MAGIC,
++            owned_inputs,
++            requires_consensus: true,
++            payload,
++        }
++    }
++
++    pub fn encode(&self) -> Vec<u8> {
++        bcs::to_bytes(self).expect("Snapper transaction serialization should not fail")
++    }
++
++    pub fn decode(data: &[u8]) -> Option<Self> {
++        let envelope: Self = bcs::from_bytes(data).ok()?;
++        (envelope.magic == SNAPPER_TRANSACTION_MAGIC).then_some(envelope)
++    }
++
++    pub fn transaction_id(data: &[u8]) -> SnapperTransactionId {
++        SnapperTransactionId::from_transaction_bytes(data)
++    }
++}
++
++/// A validator's current stance for one unresolved owned-object version.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub enum SnapperObjectStance {
++    Transaction(SnapperTransactionId),
++    Bottom,
++}
++
++/// A stance change recorded in a validator's DAG block.
++///
++/// Absence of an entry means that the author's previous stance persists.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct SnapperObjectStanceVote {
++    pub object: SnapperObjectKey,
++    pub stance: SnapperObjectStance,
++    pub reason: SnapperBottomReason,
++}
++
++/// Why a block declares Bottom on a version. Encoded in one byte.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum SnapperBottomReason {
++    /// The validator's predicate rejects the transaction.
++    Rejection,
++    /// The version is conflicted at the block.
++    Conflict,
++    /// The version timed out, or a transaction that spends it is resolved
++    /// against on another input.
++    Timeout,
++}
++
++/// The stance of one validator in the evidence of an Abort.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapperEvidence {
++    Ack,
++    Bottom {
++        reason: SnapperBottomReason,
++        /// The validator had ACKed a transaction on the version.
++        retracted: bool,
++    },
++    NoStance,
++}
++
++/// The stances at the block whose certificate decided an Abort.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SnapperAbortEvidence {
++    pub block: consensus_types::block::BlockRef,
++    pub path: SnapperResolutionPath,
++    pub validators: Vec<SnapperEvidence>,
++}
++
++/// How a current Bottom stance is interpreted from the validator's history.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapperBottomVoteKind {
++    Skip,
++    Unlock,
++}
++
++/// Final resolution of an owned-object version.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapperObjectDecision {
++    Commit(SnapperTransactionId),
++    Release,
++}
++
++/// How a Snapper object resolution was reached.
++///
++/// Evaluation metadata only; it is not consumed by the protocol.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapperResolutionPath {
++    Fast,
++    CommittedAnchor,
++}
++
++/// First local observation that an owned-object version has been resolved.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SnapperResolutionObservation {
++    pub decision: SnapperObjectDecision,
++    pub path: SnapperResolutionPath,
++    pub round: consensus_types::block::Round,
++    pub timestamp_ms: u64,
++}
++
++/// A decision that a committed-only tracker reached while it processed one commit.
++///
++/// The tracker that produces these entries sees committed blocks only, so a
++/// commit gives the same entries on every validator and on replay. Consensus does
++/// not read them to vote or order. `round` is the round of the block or anchor at
++/// which the decision was reached.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SnapperCommitDecision {
++    pub object: SnapperObjectKey,
++    pub decision: SnapperObjectDecision,
++    pub path: SnapperResolutionPath,
++    pub round: consensus_types::block::Round,
++    /// The native digest of the committed transaction, when the tracker had it
++    /// from a registrar. `None` for a release.
++    pub label: Option<String>,
++}
++
++impl SnapperCommitDecision {
++    /// The entry as it appears in the observation records.
++    pub fn to_json(&self) -> serde_json::Value {
++        let hex = |bytes: &[u8]| {
++            bytes
++                .iter()
++                .map(|byte| format!("{byte:02x}"))
++                .collect::<String>()
++        };
++        let (decision, tx) = match self.decision {
++            SnapperObjectDecision::Commit(id) => ("commit", serde_json::Value::String(hex(&id.0))),
++            SnapperObjectDecision::Release => ("release", serde_json::Value::Null),
++        };
++        serde_json::json!({
++            "object": format!("0x{}@{}", hex(&self.object.object_id), self.object.version),
++            "decision": decision,
++            "tx": tx,
++            "path": match self.path {
++                SnapperResolutionPath::Fast => "fast",
++                SnapperResolutionPath::CommittedAnchor => "anchor",
++            },
++            "round": self.round,
++            "label": self.label,
++        })
++    }
++}
++
++#[derive(Clone, Debug, Error, PartialEq, Eq)]
++pub enum SnapperStateError {
++    #[error(
++        "illegal Snapper stance transition by authority {authority}: object {object:?}, from {from:?} to {to:?}"
++    )]
++    IllegalStanceTransition {
++        authority: AuthorityIndex,
++        object: SnapperObjectKey,
++        from: SnapperObjectStance,
++        to: SnapperObjectStance,
++    },
++
++    #[error("unknown Snapper transaction {0:?}")]
++    UnknownTransaction(SnapperTransactionId),
++
++    #[error(
++        "conflicting Snapper decision for object {object:?}: existing {existing:?}, new {new:?}"
++    )]
++    ConflictingDecision {
++        object: SnapperObjectKey,
++        existing: SnapperObjectDecision,
++        new: SnapperObjectDecision,
++    },
++}
++
++/// How a Byzantine validator of the evaluation withholds its approval.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapperWithholdMode {
++    /// Declares Bottom instead of ACKing.
++    Bottom,
++}
++
++/// Evaluation-only switches. The default leaves the protocol as it was: every
++/// validator approves every transaction and there is no timeout.
++#[derive(Clone, Debug, Default)]
++pub struct SnapperEvalConfig {
++    /// For each transaction, the validators whose approval predicate rejects it.
++    pub rejecting: BTreeMap<SnapperTransactionId, BTreeSet<u32>>,
++    /// Byzantine validators that never ACK.
++    pub withholding: BTreeMap<u32, SnapperWithholdMode>,
++    /// The timeout T in rounds; `None` disables the timeout.
++    pub timeout_rounds: Option<u32>,
++}
++
++static SNAPPER_EVAL_CONFIG: std::sync::RwLock<SnapperEvalConfig> =
++    std::sync::RwLock::new(SnapperEvalConfig {
++        rejecting: BTreeMap::new(),
++        withholding: BTreeMap::new(),
++        timeout_rounds: None,
++    });
++
++/// Evaluation-only: number of attempts, by any validator in this process, to
++/// overwrite an object decision with a different one. Every rule checks the
++/// existing decision first, so a non-zero count means two rules disagreed.
++static SNAPPER_CONFLICTING_DECISIONS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
++pub fn snapper_conflicting_decisions() -> u64 {
++    SNAPPER_CONFLICTING_DECISIONS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub(crate) fn note_conflicting_decision() {
++    SNAPPER_CONFLICTING_DECISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Installs the evaluation configuration for every validator in this process.
++pub fn set_snapper_eval_config(config: SnapperEvalConfig) {
++    *SNAPPER_EVAL_CONFIG.write().unwrap() = config;
++}
++
++/// Sets only the timeout T of the evaluation configuration.
++pub fn set_snapper_eval_timeout(timeout_rounds: Option<u32>) {
++    SNAPPER_EVAL_CONFIG.write().unwrap().timeout_rounds = timeout_rounds;
++}
++
++pub(crate) fn snapper_eval_withholding(authority: AuthorityIndex) -> Option<SnapperWithholdMode> {
++    SNAPPER_EVAL_CONFIG
++        .read()
++        .unwrap()
++        .withholding
++        .get(&(authority.value() as u32))
++        .copied()
++}
++
++/// The approval predicate of `authority` for `transaction`.
++pub(crate) fn snapper_eval_approves(
++    authority: AuthorityIndex,
++    transaction: SnapperTransactionId,
++) -> bool {
++    !SNAPPER_EVAL_CONFIG
++        .read()
++        .unwrap()
++        .rejecting
++        .get(&transaction)
++        .is_some_and(|rejecters| rejecters.contains(&(authority.value() as u32)))
++}
++
++pub(crate) fn snapper_eval_timeout_rounds() -> Option<u32> {
++    SNAPPER_EVAL_CONFIG.read().unwrap().timeout_rounds
++}
++
++/// Persistent in-memory state used by the Snapper 3f+1 unlocking layer.
++///
++/// DAG-local predicates such as `Stance(id,o,b)`, `CertVisible`, and
++/// `HasCertTX` are evaluated by `TransactionVoteTracker`, because they depend
++/// on concrete block ancestry. This type keeps only persistent protocol state.
++pub struct SnapperState {
++    own_authority: AuthorityIndex,
++
++    candidates: BTreeMap<SnapperObjectKey, BTreeSet<SnapperTransactionId>>,
++
++    transaction_inputs: BTreeMap<SnapperTransactionId, Vec<SnapperObjectKey>>,
++
++    transaction_requires_consensus: BTreeMap<SnapperTransactionId, bool>,
++
++    stances: BTreeMap<SnapperObjectKey, BTreeMap<AuthorityIndex, SnapperObjectStance>>,
++
++    ever_acked: BTreeMap<SnapperObjectKey, BTreeSet<AuthorityIndex>>,
++
++    decisions: BTreeMap<SnapperObjectKey, SnapperObjectDecision>,
++
++    // Round of the first committed anchor that orders a transaction spending
++    // each object, and the objects that have timed out.
++    first_anchor_round: BTreeMap<SnapperObjectKey, consensus_types::block::Round>,
++
++    timed_out: BTreeSet<SnapperObjectKey>,
++}
++
++impl SnapperState {
++    pub fn new(own_authority: AuthorityIndex) -> Self {
++        Self {
++            own_authority,
++            candidates: BTreeMap::new(),
++            transaction_inputs: BTreeMap::new(),
++            transaction_requires_consensus: BTreeMap::new(),
++            stances: BTreeMap::new(),
++            ever_acked: BTreeMap::new(),
++            decisions: BTreeMap::new(),
++            first_anchor_round: BTreeMap::new(),
++            timed_out: BTreeSet::new(),
++        }
++    }
++
++    pub fn own_authority(&self) -> AuthorityIndex {
++        self.own_authority
++    }
++
++    /// Records a Snapper evaluation transaction and returns its stable id.
++    ///
++    /// Ordinary transactions return `None` and are ignored by Snapper.
++    pub fn record_transaction(&mut self, data: &[u8]) -> Option<SnapperTransactionId> {
++        let envelope = SnapperTransactionEnvelope::decode(data)?;
++        let transaction = SnapperTransactionEnvelope::transaction_id(data);
++
++        self.transaction_inputs
++            .entry(transaction)
++            .or_insert_with(|| envelope.owned_inputs.clone());
++
++        self.transaction_requires_consensus
++            .entry(transaction)
++            .or_insert(envelope.requires_consensus);
++
++        for object in envelope.owned_inputs {
++            self.candidates
++                .entry(object)
++                .or_default()
++                .insert(transaction);
++        }
++
++        Some(transaction)
++    }
++
++    pub fn record_candidate(
++        &mut self,
++        object: SnapperObjectKey,
++        transaction: SnapperTransactionId,
++    ) {
++        self.candidates
++            .entry(object)
++            .or_default()
++            .insert(transaction);
++    }
++
++    pub fn owned_inputs(&self, transaction: SnapperTransactionId) -> Option<&[SnapperObjectKey]> {
++        self.transaction_inputs.get(&transaction).map(Vec::as_slice)
++    }
++
++    pub fn transaction_ids(&self) -> impl Iterator<Item = SnapperTransactionId> + '_ {
++        self.transaction_inputs.keys().copied()
++    }
++
++    pub fn requires_consensus(&self, transaction: SnapperTransactionId) -> bool {
++        self.transaction_requires_consensus
++            .get(&transaction)
++            .copied()
++            .unwrap_or(false)
++    }
++
++    pub fn objects(&self) -> impl Iterator<Item = SnapperObjectKey> + '_ {
++        self.candidates.keys().copied()
++    }
++
++    pub fn candidates(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> impl Iterator<Item = &SnapperTransactionId> {
++        self.candidates
++            .get(object)
++            .into_iter()
++            .flat_map(|candidates| candidates.iter())
++    }
++
++    pub fn candidate_count(&self, object: &SnapperObjectKey) -> usize {
++        self.candidates.get(object).map_or(0, BTreeSet::len)
++    }
++
++    pub fn is_conflicted(&self, object: &SnapperObjectKey) -> bool {
++        self.candidate_count(object) >= 2
++    }
++
++    pub fn stance(
++        &self,
++        authority: AuthorityIndex,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperObjectStance> {
++        self.stances
++            .get(object)
++            .and_then(|stances| stances.get(&authority))
++            .copied()
++    }
++
++    pub fn own_stance(&self, object: &SnapperObjectKey) -> Option<SnapperObjectStance> {
++        self.stance(self.own_authority, object)
++    }
++
++    pub fn previously_acked(&self, authority: AuthorityIndex, object: &SnapperObjectKey) -> bool {
++        self.ever_acked
++            .get(object)
++            .is_some_and(|authorities| authorities.contains(&authority))
++    }
++
++    pub fn bottom_vote_kind(
++        &self,
++        authority: AuthorityIndex,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperBottomVoteKind> {
++        if self.stance(authority, object) != Some(SnapperObjectStance::Bottom) {
++            return None;
++        }
++
++        if self.previously_acked(authority, object) {
++            Some(SnapperBottomVoteKind::Unlock)
++        } else {
++            Some(SnapperBottomVoteKind::Skip)
++        }
++    }
++
++    pub fn apply_own_stance(
++        &mut self,
++        object: SnapperObjectKey,
++        stance: SnapperObjectStance,
++    ) -> Result<(), SnapperStateError> {
++        self.apply_stance(self.own_authority, object, stance)
++    }
++
++    /// Honest validators may move only:
++    ///
++    /// none -> tx
++    /// none -> Bottom
++    /// tx   -> Bottom
++    ///
++    /// Repeating the same stance is harmless.
++    pub fn apply_stance(
++        &mut self,
++        authority: AuthorityIndex,
++        object: SnapperObjectKey,
++        new_stance: SnapperObjectStance,
++    ) -> Result<(), SnapperStateError> {
++        let current = self.stance(authority, &object);
++
++        match (current, new_stance) {
++            (None, SnapperObjectStance::Transaction(transaction)) => {
++                self.record_candidate(object, transaction);
++                self.ever_acked.entry(object).or_default().insert(authority);
++                self.stances
++                    .entry(object)
++                    .or_default()
++                    .insert(authority, new_stance);
++                Ok(())
++            }
++
++            (None, SnapperObjectStance::Bottom) => {
++                self.stances
++                    .entry(object)
++                    .or_default()
++                    .insert(authority, new_stance);
++                Ok(())
++            }
++
++            (
++                Some(SnapperObjectStance::Transaction(current_transaction)),
++                SnapperObjectStance::Transaction(new_transaction),
++            ) if current_transaction == new_transaction => Ok(()),
++
++            (Some(SnapperObjectStance::Transaction(_)), SnapperObjectStance::Bottom) => {
++                self.stances
++                    .entry(object)
++                    .or_default()
++                    .insert(authority, SnapperObjectStance::Bottom);
++                Ok(())
++            }
++
++            (Some(SnapperObjectStance::Bottom), SnapperObjectStance::Bottom) => Ok(()),
++
++            (Some(from), to) => Err(SnapperStateError::IllegalStanceTransition {
++                authority,
++                object,
++                from,
++                to,
++            }),
++        }
++    }
++
++    pub fn decision(&self, object: &SnapperObjectKey) -> Option<SnapperObjectDecision> {
++        self.decisions.get(object).copied()
++    }
++
++    pub fn decisions(
++        &self,
++    ) -> impl Iterator<Item = (SnapperObjectKey, SnapperObjectDecision)> + '_ {
++        self.decisions
++            .iter()
++            .map(|(object, decision)| (*object, *decision))
++    }
++
++    pub fn is_resolved(&self, object: &SnapperObjectKey) -> bool {
++        self.decisions.contains_key(object)
++    }
++
++    pub fn is_transaction_dead(&self, transaction: SnapperTransactionId) -> bool {
++        let Some(inputs) = self.owned_inputs(transaction) else {
++            return true;
++        };
++
++        inputs.iter().any(|object| {
++            self.decision(object)
++                .is_some_and(|decision| decision != SnapperObjectDecision::Commit(transaction))
++        })
++    }
++
++    pub fn can_commit_transaction(&self, transaction: SnapperTransactionId) -> bool {
++        let Some(inputs) = self.owned_inputs(transaction) else {
++            return false;
++        };
++
++        inputs.iter().all(|object| match self.decision(object) {
++            None => true,
++            Some(SnapperObjectDecision::Commit(existing)) => existing == transaction,
++            Some(SnapperObjectDecision::Release) => false,
++        })
++    }
++
++    /// Commits a transaction on every owned input.
++    ///
++    /// The operation is atomic with respect to this in-memory state: all inputs
++    /// are checked before any decision is written.
++    pub fn commit_transaction(
++        &mut self,
++        transaction: SnapperTransactionId,
++    ) -> Result<Vec<(SnapperObjectKey, SnapperObjectDecision)>, SnapperStateError> {
++        let Some(inputs) = self.owned_inputs(transaction).map(|inputs| inputs.to_vec()) else {
++            return Err(SnapperStateError::UnknownTransaction(transaction));
++        };
++
++        let new_decision = SnapperObjectDecision::Commit(transaction);
++        for object in &inputs {
++            if let Some(existing) = self.decision(object)
++                && existing != new_decision
++            {
++                note_conflicting_decision();
++                return Err(SnapperStateError::ConflictingDecision {
++                    object: *object,
++                    existing,
++                    new: new_decision,
++                });
++            }
++        }
++
++        let mut changed = Vec::new();
++        for object in inputs {
++            if self.decision(&object).is_none() {
++                self.decisions.insert(object, new_decision);
++                changed.push((object, new_decision));
++            }
++        }
++        Ok(changed)
++    }
++
++    pub fn release_object(
++        &mut self,
++        object: SnapperObjectKey,
++    ) -> Result<Vec<(SnapperObjectKey, SnapperObjectDecision)>, SnapperStateError> {
++        let new_decision = SnapperObjectDecision::Release;
++        match self.decision(&object) {
++            None => {
++                self.decisions.insert(object, new_decision);
++                Ok(vec![(object, new_decision)])
++            }
++            Some(existing) if existing == new_decision => Ok(vec![]),
++            Some(existing) => {
++                note_conflicting_decision();
++                Err(SnapperStateError::ConflictingDecision {
++                    object,
++                    existing,
++                    new: new_decision,
++                })
++            }
++        }
++    }
++
++    /// Timeout rule at a committed anchor of round `anchor_round`, for the
++    /// unresolved objects spent by the transactions it orders: an object times
++    /// out once an anchor `timeout` or more rounds after the first anchor that
++    /// orders a transaction spending it leaves it unresolved.
++    pub fn apply_timeout(
++        &mut self,
++        anchor_round: consensus_types::block::Round,
++        ordered_objects: &BTreeSet<SnapperObjectKey>,
++        timeout: u32,
++    ) {
++        for object in ordered_objects {
++            if self.is_resolved(object) {
++                continue;
++            }
++            let first = *self
++                .first_anchor_round
++                .entry(*object)
++                .or_insert(anchor_round);
++            if anchor_round >= first + timeout {
++                self.timed_out.insert(*object);
++            }
++        }
++    }
++
++    pub fn is_timed_out(&self, object: &SnapperObjectKey) -> bool {
++        self.timed_out.contains(object)
++    }
++
++    /// Recovery closure for the local proposal history accumulated so far.
++    ///
++    /// Conflicted objects enter the set first; then all sibling owned inputs of
++    /// their candidates are included, matching the closure used by the paper.
++    pub fn current_recovery_objects(&self) -> BTreeSet<SnapperObjectKey> {
++        let mut recovery = BTreeSet::new();
++
++        for object in self.objects() {
++            let has_dead_candidate = self
++                .candidates(&object)
++                .any(|transaction| self.is_transaction_dead(*transaction));
++            if self.is_conflicted(&object) || has_dead_candidate || self.timed_out.contains(&object) {
++                recovery.insert(object);
++            }
++        }
++
++        loop {
++            let before = recovery.len();
++            let current = recovery.iter().copied().collect::<Vec<_>>();
++
++            for object in current {
++                let candidates = self.candidates.get(&object).cloned().unwrap_or_default();
++                for transaction in candidates {
++                    if let Some(inputs) = self.owned_inputs(transaction) {
++                        recovery.extend(inputs.iter().copied());
++                    }
++                }
++            }
++
++            if recovery.len() == before {
++                break;
++            }
++        }
++
++        recovery
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn object(version: u64) -> SnapperObjectKey {
++        SnapperObjectKey {
++            object_id: [7; SNAPPER_OBJECT_ID_LENGTH],
++            version,
++        }
++    }
++
++    fn transaction_bytes(inputs: Vec<SnapperObjectKey>, seed: u8) -> Vec<u8> {
++        SnapperTransactionEnvelope::new(inputs, vec![seed; 16]).encode()
++    }
++
++    #[test]
++    fn envelope_round_trip() {
++        let object = object(3);
++        let envelope = SnapperTransactionEnvelope::new(vec![object], vec![1, 2, 3]);
++        let encoded = envelope.encode();
++
++        assert_eq!(SnapperTransactionEnvelope::decode(&encoded), Some(envelope));
++        assert!(SnapperTransactionEnvelope::decode(b"ordinary transaction").is_none());
++    }
++
++    #[test]
++    fn ack_then_bottom_is_unlock_vote() {
++        let authority = AuthorityIndex::new_for_test(0);
++        let mut state = SnapperState::new(authority);
++        let object = object(0);
++        let bytes = transaction_bytes(vec![object], 1);
++        let tx = state.record_transaction(&bytes).unwrap();
++
++        state
++            .apply_own_stance(object, SnapperObjectStance::Transaction(tx))
++            .unwrap();
++        state
++            .apply_own_stance(object, SnapperObjectStance::Bottom)
++            .unwrap();
++
++        assert_eq!(
++            state.bottom_vote_kind(authority, &object),
++            Some(SnapperBottomVoteKind::Unlock)
++        );
++    }
++
++    #[test]
++    fn bottom_without_ack_is_skip_vote() {
++        let authority = AuthorityIndex::new_for_test(0);
++        let mut state = SnapperState::new(authority);
++        let object = object(0);
++
++        state
++            .apply_own_stance(object, SnapperObjectStance::Bottom)
++            .unwrap();
++
++        assert_eq!(
++            state.bottom_vote_kind(authority, &object),
++            Some(SnapperBottomVoteKind::Skip)
++        );
++    }
++
++    #[test]
++    fn recovery_closes_over_sibling_inputs() {
++        let authority = AuthorityIndex::new_for_test(0);
++        let mut state = SnapperState::new(authority);
++        let o0 = object(0);
++        let o1 = object(1);
++
++        let tx0 = state
++            .record_transaction(&transaction_bytes(vec![o0, o1], 1))
++            .unwrap();
++        let tx1 = state
++            .record_transaction(&transaction_bytes(vec![o0], 2))
++            .unwrap();
++
++        assert_ne!(tx0, tx1);
++
++        let recovery = state.current_recovery_objects();
++        assert!(recovery.contains(&o0));
++        assert!(recovery.contains(&o1));
++    }
++
++    #[test]
++    fn transaction_decision_is_atomic_across_owned_inputs() {
++        let authority = AuthorityIndex::new_for_test(0);
++        let mut state = SnapperState::new(authority);
++        let o0 = object(0);
++        let o1 = object(1);
++        let tx = state
++            .record_transaction(&transaction_bytes(vec![o0, o1], 1))
++            .unwrap();
++
++        let changed = state.commit_transaction(tx).unwrap();
++        assert_eq!(changed.len(), 2);
++        assert_eq!(state.decision(&o0), Some(SnapperObjectDecision::Commit(tx)));
++        assert_eq!(state.decision(&o1), Some(SnapperObjectDecision::Commit(tx)));
++    }
++}
+diff --git a/consensus/core/src/snapper_tracker.rs b/consensus/core/src/snapper_tracker.rs
+new file mode 100644
+index 00000000..2f3467ff
+--- /dev/null
++++ b/consensus/core/src/snapper_tracker.rs
+@@ -0,0 +1,1566 @@
++// Copyright (c) Mysten Labs, Inc.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Snapper votes, certificates and decisions over the DAG.
++//!
++//! Every block gets, once, a summary of its causal history: for each validator
++//! the latest block of that validator in it, whether that validator has forked
++//! there, the active Snapper transactions in it, and the transactions that have
++//! a transaction certificate in it. The summary of a block is merged from the
++//! summaries of its ancestors, so no causal history is ever traversed.
++//!
++//! The stance of a validator `v` on a version `o` at a block `b` is the stance
++//! that `v` holds as of its latest block in the causal history of `b`, and
++//! `none` if `v` forked there. Each block stores the cumulative stances of its
++//! author. An ACK is implicit: the first block of `v` whose causal history
++//! holds a transaction that spends `o` declares that transaction if it is the
++//! only one and the block carries no entry for `o`. Entries declare Bottom.
++
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    sync::Arc,
++};
++
++use consensus_config::{AuthorityIndex, Stake};
++use consensus_types::block::{BlockRef, Round};
++
++use crate::{
++    BlockAPI as _, VerifiedBlock,
++    block::{GENESIS_ROUND, Transaction},
++    context::Context,
++    snapper::{
++        SNAPPER_OBJECT_ID_LENGTH, SnapperObjectDecision, SnapperObjectKey, SnapperObjectStance,
++        SnapperAbortEvidence, SnapperBottomReason, SnapperCommitDecision, SnapperEvidence,
++        SnapperObjectStanceVote,
++        SnapperResolutionObservation, SnapperResolutionPath,
++        SnapperTransactionEnvelope, SnapperTransactionId,
++        note_conflicting_decision, snapper_eval_approves, snapper_eval_timeout_rounds,
++        snapper_eval_withholding,
++    },
++    snapper_observer::SnapperRegistrar,
++};
++
++/// Evaluation metadata about resolutions is kept this many rounds below the GC
++/// round, so that harnesses can read it after the version is pruned.
++const OBSERVATION_RETENTION_ROUNDS: Round = 200;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Stance {
++    None,
++    Tx(SnapperTransactionId),
++    Bottom,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct ObjectStance {
++    stance: Stance,
++    /// The validator had a transaction as its stance on the version, so its
++    /// Bottom is an unlock vote rather than a skip vote.
++    had_tx: bool,
++    /// The reason of the latest Bottom declaration.
++    reason: Option<SnapperBottomReason>,
++}
++
++type Stances = BTreeMap<SnapperObjectKey, ObjectStance>;
++
++struct BlockState {
++    round: Round,
++    own_prev: Option<BlockRef>,
++    /// Latest block of each validator in the reflexive causal history.
++    latest: Vec<Option<BlockRef>>,
++    /// Validators with two blocks that are not on one chain in the history.
++    forked: Vec<bool>,
++    /// Highest round of an ancestor that was absent (below GC) at insertion.
++    truncated_below: Round,
++    /// The author's stances are unknown because its own chain is truncated.
++    stances_unknown: bool,
++    /// Active Snapper transactions in the reflexive causal history.
++    txs: Arc<BTreeSet<SnapperTransactionId>>,
++    /// Cumulative stances of the author as of this block.
++    stances: Arc<Stances>,
++    /// Active transactions with a transaction certificate in the history.
++    certified: Arc<BTreeSet<SnapperTransactionId>>,
++    tx_certs: Vec<SnapperTransactionId>,
++    unlock_certs: Vec<SnapperObjectKey>,
++}
++
++struct TxInfo {
++    inputs: Vec<SnapperObjectKey>,
++    cert_authors: BTreeSet<AuthorityIndex>,
++    /// The native transaction digest, present when a registrar supplied the inputs.
++    label: Option<String>,
++    /// True for a transaction with shared inputs, which a registrar reports. Its fast decision
++    /// is not taken: it is decided by the committed anchor that orders it.
++    requires_consensus: bool,
++}
++
++/// Summary of a causal history, shared by block insertion and proposals.
++struct HistorySummary {
++    latest: Vec<Option<BlockRef>>,
++    forked: Vec<bool>,
++    truncated_below: Round,
++    txs: BTreeSet<SnapperTransactionId>,
++    certified: BTreeSet<SnapperTransactionId>,
++}
++
++pub(crate) struct SnapperTracker {
++    context: Arc<Context>,
++    /// Set only on observer trackers, which read native payloads through it.
++    registrar: Option<SnapperRegistrar>,
++    /// Stances are read from blocks at most this many rounds below the block
++    /// that reads them, so that the result does not depend on local GC.
++    window: Round,
++    gc_round: Round,
++    blocks: BTreeMap<BlockRef, BlockState>,
++    /// Blocks waiting for an ancestor above the GC round.
++    pending: BTreeMap<BlockRef, VerifiedBlock>,
++    latest_by_author: Vec<Option<BlockRef>>,
++    txs: BTreeMap<SnapperTransactionId, TxInfo>,
++    /// Transactions spending each unresolved version.
++    spenders: BTreeMap<SnapperObjectKey, BTreeSet<SnapperTransactionId>>,
++    /// Decisions with the round at which they were taken, until GC passes it.
++    decisions: BTreeMap<SnapperObjectKey, (SnapperObjectDecision, Round)>,
++    /// Highest resolved version per object after its decision is pruned: the
++    /// versions that no longer exist, as the state machine would know them.
++    resolved_versions: BTreeMap<[u8; SNAPPER_OBJECT_ID_LENGTH], u64>,
++    ordered_certs: BTreeSet<SnapperTransactionId>,
++    /// The first ordered block that forms an unlock certificate per version.
++    ordered_unlock: BTreeMap<SnapperObjectKey, BlockRef>,
++    abort_evidence: BTreeMap<SnapperObjectKey, (SnapperAbortEvidence, Round)>,
++    ordered_objects: BTreeSet<SnapperObjectKey>,
++    first_anchor_round: BTreeMap<SnapperObjectKey, Round>,
++    timed_out: BTreeSet<SnapperObjectKey>,
++    observations: BTreeMap<SnapperObjectKey, SnapperResolutionObservation>,
++    /// Objects resolved since `take_commit_decisions` was last called. Only
++    /// filled when `collect_decisions` is set, because only some trackers
++    /// drain it.
++    newly_resolved: Vec<SnapperObjectKey>,
++    collect_decisions: bool,
++    /// Evaluation counters: blocks inserted with an ancestor absent below GC,
++    /// and ordered blocks whose certificates were never computed.
++    truncated_insertions: u64,
++    ordered_without_state: u64,
++}
++
++impl SnapperTracker {
++    pub(crate) fn new(context: Arc<Context>) -> Self {
++        let n = context.committee.size();
++        let window = context.protocol_config.gc_depth().max(1);
++        Self {
++            context,
++            registrar: None,
++            window,
++            gc_round: GENESIS_ROUND,
++            blocks: BTreeMap::new(),
++            pending: BTreeMap::new(),
++            latest_by_author: vec![None; n],
++            txs: BTreeMap::new(),
++            spenders: BTreeMap::new(),
++            decisions: BTreeMap::new(),
++            resolved_versions: BTreeMap::new(),
++            ordered_certs: BTreeSet::new(),
++            ordered_unlock: BTreeMap::new(),
++            abort_evidence: BTreeMap::new(),
++            ordered_objects: BTreeSet::new(),
++            first_anchor_round: BTreeMap::new(),
++            timed_out: BTreeSet::new(),
++            observations: BTreeMap::new(),
++            newly_resolved: Vec::new(),
++            collect_decisions: false,
++            truncated_insertions: 0,
++            ordered_without_state: 0,
++        }
++    }
++
++    // ----- Versions and transactions -----
++
++    fn decision(&self, object: &SnapperObjectKey) -> Option<SnapperObjectDecision> {
++        self.decisions.get(object).map(|(decision, _)| *decision)
++    }
++
++    fn is_resolved(&self, object: &SnapperObjectKey) -> bool {
++        self.decisions.contains_key(object)
++            || self
++                .resolved_versions
++                .get(&object.object_id)
++                .is_some_and(|version| *version >= object.version)
++    }
++
++    fn inputs(&self, transaction: &SnapperTransactionId) -> &[SnapperObjectKey] {
++        self.txs
++            .get(transaction)
++            .map_or(&[], |info| info.inputs.as_slice())
++    }
++
++    /// A transaction is active while one of its inputs is unresolved.
++    fn is_active(&self, transaction: &SnapperTransactionId) -> bool {
++        self.inputs(transaction)
++            .iter()
++            .any(|object| !self.is_resolved(object))
++    }
++
++    /// An input is consumed by another transaction or released.
++    fn is_resolved_against(&self, transaction: &SnapperTransactionId) -> bool {
++        self.inputs(transaction).iter().any(|object| {
++            self.is_resolved(object)
++                && self.decision(object) != Some(SnapperObjectDecision::Commit(*transaction))
++        })
++    }
++
++    /// A tracker for observation: it reads owned inputs with `registrar` in
++    /// place of the Snapper envelope. It must not drive proposals or decisions
++    /// that the node acts on.
++    pub(crate) fn with_registrar(context: Arc<Context>, registrar: SnapperRegistrar) -> Self {
++        Self {
++            registrar: Some(registrar),
++            ..Self::new(context)
++        }
++    }
++
++    /// Makes the tracker list its decisions for `take_commit_decisions`.
++    pub(crate) fn collecting_decisions(mut self) -> Self {
++        self.collect_decisions = true;
++        self
++    }
++
++    pub(crate) fn tx_certs_of(&self, block: &BlockRef) -> Option<&[SnapperTransactionId]> {
++        self.blocks
++            .get(block)
++            .map(|state| state.tx_certs.as_slice())
++    }
++
++    /// The validators whose stances acknowledge `transaction` at `block`, its
++    /// author included. Empty if the block has not been processed.
++    pub(crate) fn tx_cert_supporters(
++        &self,
++        block: &BlockRef,
++        transaction: SnapperTransactionId,
++    ) -> Vec<AuthorityIndex> {
++        let Some(state) = self.blocks.get(block) else {
++            return vec![];
++        };
++        let inputs = self.inputs(&transaction);
++        self.context
++            .committee
++            .authorities()
++            .map(|(authority, _)| authority)
++            .filter(|authority| {
++                let stances = if *authority == block.author {
++                    Some(state.stances.as_ref())
++                } else {
++                    self.stances_from(
++                        &state.latest,
++                        &state.forked,
++                        state.truncated_below,
++                        state.round,
++                        authority.value(),
++                    )
++                };
++                stances.is_some_and(|stances| Self::acks(stances, inputs, transaction))
++            })
++            .collect()
++    }
++
++    fn owned_inputs(&self, data: &[u8]) -> Option<(Vec<SnapperObjectKey>, Option<String>, bool)> {
++        match &self.registrar {
++            Some(registrar) => registrar(data).map(|registration| {
++                (
++                    registration.owned_inputs,
++                    Some(registration.label),
++                    registration.requires_consensus,
++                )
++            }),
++            None => SnapperTransactionEnvelope::decode(data)
++                .map(|envelope| (envelope.owned_inputs, None, false)),
++        }
++    }
++
++    fn record_transaction(&mut self, transaction: &Transaction) -> Option<SnapperTransactionId> {
++        let (owned_inputs, label, requires_consensus) = self.owned_inputs(transaction.data())?;
++        let id = SnapperTransactionEnvelope::transaction_id(transaction.data());
++        if !self.txs.contains_key(&id) {
++            let unresolved = owned_inputs
++                .iter()
++                .filter(|object| !self.is_resolved(object))
++                .copied()
++                .collect::<Vec<_>>();
++            if unresolved.is_empty() {
++                return Some(id);
++            }
++            for object in unresolved {
++                self.spenders.entry(object).or_default().insert(id);
++            }
++            self.txs.insert(
++                id,
++                TxInfo {
++                    inputs: owned_inputs,
++                    cert_authors: BTreeSet::new(),
++                    label,
++                    requires_consensus,
++                },
++            );
++        }
++        Some(id)
++    }
++
++    fn spenders_in(
++        &self,
++        txs: &BTreeSet<SnapperTransactionId>,
++        object: &SnapperObjectKey,
++    ) -> usize {
++        self.spenders
++            .get(object)
++            .map_or(0, |spenders| spenders.intersection(txs).count())
++    }
++
++    // ----- Decisions -----
++
++    fn record_observation(
++        &mut self,
++        object: SnapperObjectKey,
++        decision: SnapperObjectDecision,
++        path: SnapperResolutionPath,
++        round: Round,
++    ) {
++        let timestamp_ms = self.context.clock.timestamp_utc_ms();
++        self.observations
++            .entry(object)
++            .or_insert(SnapperResolutionObservation {
++                decision,
++                path,
++                round,
++                timestamp_ms,
++            });
++    }
++
++    fn resolve(
++        &mut self,
++        object: SnapperObjectKey,
++        decision: SnapperObjectDecision,
++        path: SnapperResolutionPath,
++        round: Round,
++    ) {
++        self.decisions.insert(object, (decision, round));
++        if self.collect_decisions {
++            self.newly_resolved.push(object);
++        }
++        self.spenders.remove(&object);
++        self.ordered_unlock.remove(&object);
++        self.ordered_objects.remove(&object);
++        self.first_anchor_round.remove(&object);
++        self.timed_out.remove(&object);
++        self.record_observation(object, decision, path, round);
++    }
++
++    /// Decides Commit for `transaction`, which aborts every transaction that
++    /// conflicts with it.
++    fn commit(
++        &mut self,
++        transaction: SnapperTransactionId,
++        path: SnapperResolutionPath,
++        round: Round,
++    ) {
++        let decision = SnapperObjectDecision::Commit(transaction);
++        let inputs = self.inputs(&transaction).to_vec();
++        if inputs
++            .iter()
++            .any(|object| self.is_resolved(object) && self.decision(object) != Some(decision))
++        {
++            note_conflicting_decision();
++            return;
++        }
++        for object in inputs {
++            if !self.is_resolved(&object) {
++                self.resolve(object, decision, path, round);
++            }
++        }
++        self.ordered_certs.remove(&transaction);
++    }
++
++    /// Decides Abort for every transaction that spends `object` and releases it.
++    fn release(&mut self, object: SnapperObjectKey, path: SnapperResolutionPath, round: Round) {
++        match self.decision(&object) {
++            None if !self.is_resolved(&object) => {
++                self.resolve(object, SnapperObjectDecision::Release, path, round)
++            }
++            Some(SnapperObjectDecision::Release) | None => {}
++            Some(SnapperObjectDecision::Commit(_)) => note_conflicting_decision(),
++        }
++    }
++
++    /// Releases `object` and records the stances at `block`, whose certificate
++    /// decided the Abort.
++    fn release_with_evidence(
++        &mut self,
++        object: SnapperObjectKey,
++        block: BlockRef,
++        path: SnapperResolutionPath,
++        round: Round,
++    ) {
++        let validators = self.evidence_at(block, &object);
++        self.release(object, path, round);
++        if let Some(validators) = validators {
++            self.abort_evidence.insert(
++                object,
++                (
++                    SnapperAbortEvidence {
++                        block,
++                        path,
++                        validators,
++                    },
++                    round,
++                ),
++            );
++        }
++    }
++
++    fn evidence_at(&self, block: BlockRef, object: &SnapperObjectKey) -> Option<Vec<SnapperEvidence>> {
++        let state = self.blocks.get(&block)?;
++        let author = block.author.value();
++        let evidence = (0..self.context.committee.size())
++            .map(|v| {
++                let stances = if v == author {
++                    Some(state.stances.as_ref())
++                } else {
++                    self.stances_from(&state.latest, &state.forked, state.truncated_below, state.round, v)
++                };
++                match stances.and_then(|stances| stances.get(object)) {
++                    Some(ObjectStance {
++                        stance: Stance::Bottom,
++                        had_tx,
++                        reason: Some(reason),
++                    }) => SnapperEvidence::Bottom {
++                        reason: *reason,
++                        retracted: *had_tx,
++                    },
++                    Some(ObjectStance {
++                        stance: Stance::Tx(_),
++                        ..
++                    }) => SnapperEvidence::Ack,
++                    _ => SnapperEvidence::NoStance,
++                }
++            })
++            .collect();
++        Some(evidence)
++    }
++
++    fn can_commit(&self, transaction: &SnapperTransactionId) -> bool {
++        !self.inputs(transaction).is_empty() && !self.is_resolved_against(transaction)
++    }
++
++    fn stake_of(&self, v: usize) -> Stake {
++        let committee = &self.context.committee;
++        committee.stake(committee.to_authority_index(v).unwrap())
++    }
++
++    fn quorum(&self) -> Stake {
++        self.context.committee.quorum_threshold()
++    }
++
++    /// 2f+1 validators, by stake.
++    fn direct_threshold(&self) -> Stake {
++        let faulty = self.context.committee.total_stake() - self.quorum();
++        2 * faulty + 1
++    }
++
++    // ----- Causal-history summaries -----
++
++    /// Whether `low` is on the chain of own ancestors of `high`.
++    fn on_chain(&self, high: BlockRef, low: BlockRef) -> bool {
++        let mut current = Some(high);
++        while let Some(reference) = current {
++            if reference == low {
++                return true;
++            }
++            let Some(state) = self.blocks.get(&reference) else {
++                return false;
++            };
++            if state.round <= low.round {
++                return false;
++            }
++            current = state.own_prev;
++        }
++        false
++    }
++
++    fn merge_latest(
++        &self,
++        latest: &mut [Option<BlockRef>],
++        forked: &mut [bool],
++        author: usize,
++        candidate: BlockRef,
++    ) {
++        match latest[author] {
++            None => latest[author] = Some(candidate),
++            Some(current) if current == candidate => {}
++            Some(current) => {
++                let (high, low) = if current.round >= candidate.round {
++                    (current, candidate)
++                } else {
++                    (candidate, current)
++                };
++                // A block below the window cannot be read, so it cannot fork.
++                if high.round == low.round
++                    || (low.round + self.window >= high.round && !self.on_chain(high, low))
++                {
++                    forked[author] = true;
++                }
++                latest[author] = Some(high);
++            }
++        }
++    }
++
++    fn summarize(
++        &self,
++        ancestors: &[BlockRef],
++        own_transactions: &[SnapperTransactionId],
++    ) -> HistorySummary {
++        let n = self.context.committee.size();
++        let mut summary = HistorySummary {
++            latest: vec![None; n],
++            forked: vec![false; n],
++            truncated_below: GENESIS_ROUND,
++            txs: own_transactions
++                .iter()
++                .filter(|tx| self.is_active(tx))
++                .copied()
++                .collect(),
++            certified: BTreeSet::new(),
++        };
++        for ancestor in ancestors {
++            let Some(state) = self.blocks.get(ancestor) else {
++                if ancestor.round != GENESIS_ROUND {
++                    summary.truncated_below = summary.truncated_below.max(ancestor.round);
++                }
++                continue;
++            };
++            summary.truncated_below = summary.truncated_below.max(state.truncated_below);
++            for author in 0..n {
++                summary.forked[author] |= state.forked[author];
++                if let Some(candidate) = state.latest[author] {
++                    self.merge_latest(
++                        &mut summary.latest,
++                        &mut summary.forked,
++                        author,
++                        candidate,
++                    );
++                }
++            }
++            summary
++                .txs
++                .extend(state.txs.iter().filter(|tx| self.is_active(tx)));
++            summary
++                .certified
++                .extend(state.certified.iter().filter(|tx| self.is_active(tx)));
++        }
++        summary
++    }
++
++    /// Cumulative stances of an author at a block, from those at its previous
++    /// block, the transactions that enter its history, and its Bottom entries.
++    fn derive_stances(
++        &self,
++        previous: Option<&Stances>,
++        txs: &BTreeSet<SnapperTransactionId>,
++        new_txs: &[SnapperTransactionId],
++        entries: &BTreeMap<SnapperObjectKey, SnapperBottomReason>,
++    ) -> Stances {
++        let mut stances = previous
++            .map(|previous| {
++                previous
++                    .iter()
++                    .filter(|(object, _)| !self.is_resolved(object))
++                    .map(|(object, stance)| (*object, *stance))
++                    .collect::<Stances>()
++            })
++            .unwrap_or_default();
++        for transaction in new_txs {
++            for object in self.inputs(transaction) {
++                if self.is_resolved(object) || stances.contains_key(object) {
++                    continue;
++                }
++                // This is the first block of the author whose history holds a
++                // transaction that spends the version.
++                let stance = if let Some(reason) = entries.get(object) {
++                    ObjectStance {
++                        stance: Stance::Bottom,
++                        had_tx: false,
++                        reason: Some(*reason),
++                    }
++                } else if self.spenders_in(txs, object) == 1 {
++                    ObjectStance {
++                        stance: Stance::Tx(*transaction),
++                        had_tx: true,
++                        reason: None,
++                    }
++                } else {
++                    ObjectStance {
++                        stance: Stance::None,
++                        had_tx: false,
++                        reason: None,
++                    }
++                };
++                stances.insert(*object, stance);
++            }
++        }
++        for (object, reason) in entries {
++            if self.is_resolved(object) {
++                continue;
++            }
++            stances
++                .entry(*object)
++                .and_modify(|stance| {
++                    stance.stance = Stance::Bottom;
++                    stance.reason = Some(*reason);
++                })
++                .or_insert(ObjectStance {
++                    stance: Stance::Bottom,
++                    had_tx: false,
++                    reason: Some(*reason),
++                });
++        }
++        stances
++    }
++
++    /// Stances of validator `v` at a block with summary `summary` and round
++    /// `round`; `None` when they do not count.
++    fn stances_of<'a>(
++        &'a self,
++        summary: &HistorySummary,
++        round: Round,
++        v: usize,
++    ) -> Option<&'a Stances> {
++        self.stances_from(&summary.latest, &summary.forked, summary.truncated_below, round, v)
++    }
++
++    fn stances_from<'a>(
++        &'a self,
++        latest: &[Option<BlockRef>],
++        forked: &[bool],
++        truncated_below: Round,
++        round: Round,
++        v: usize,
++    ) -> Option<&'a Stances> {
++        if forked[v] {
++            return None;
++        }
++        let latest = latest[v]?;
++        if latest.round + self.window < round || latest.round <= truncated_below {
++            return None;
++        }
++        let state = self.blocks.get(&latest)?;
++        (!state.stances_unknown).then_some(state.stances.as_ref())
++    }
++
++    fn acks(stances: &Stances, inputs: &[SnapperObjectKey], transaction: SnapperTransactionId) -> bool {
++        !inputs.is_empty()
++            && inputs.iter().all(|object| {
++                stances
++                    .get(object)
++                    .is_some_and(|stance| stance.stance == Stance::Tx(transaction))
++            })
++    }
++
++    /// Whether `n - f` validators ACK `transaction` at a block, given the
++    /// stances of its author.
++    fn forms_tx_cert(
++        &self,
++        summary: &HistorySummary,
++        round: Round,
++        author: usize,
++        author_stances: &Stances,
++        transaction: SnapperTransactionId,
++    ) -> bool {
++        let inputs = self.inputs(&transaction);
++        if !Self::acks(author_stances, inputs, transaction) {
++            return false;
++        }
++        let committee = &self.context.committee;
++        let mut stake = self.stake_of(author);
++        for v in 0..committee.size() {
++            if v == author {
++                continue;
++            }
++            if self
++                .stances_of(summary, round, v)
++                .is_some_and(|stances| Self::acks(stances, inputs, transaction))
++            {
++                stake += self.stake_of(v);
++            }
++        }
++        stake >= self.quorum()
++    }
++
++    /// Stake of validators at Bottom on `object`, and of those among them that
++    /// cast skip votes.
++    fn bottom_stake(
++        &self,
++        summary: &HistorySummary,
++        round: Round,
++        author: usize,
++        author_stances: &Stances,
++        object: &SnapperObjectKey,
++    ) -> (Stake, Stake) {
++        let committee = &self.context.committee;
++        let (mut unlock, mut skip) = (0, 0);
++        for v in 0..committee.size() {
++            let stances = if v == author {
++                Some(author_stances)
++            } else {
++                self.stances_of(summary, round, v)
++            };
++            if let Some(stance) = stances.and_then(|stances| stances.get(object))
++                && stance.stance == Stance::Bottom
++            {
++                let stake = self.stake_of(v);
++                unlock += stake;
++                if !stance.had_tx {
++                    skip += stake;
++                }
++            }
++        }
++        (unlock, skip)
++    }
++
++    // ----- Block insertion -----
++
++    pub(crate) fn add_block(&mut self, block: &VerifiedBlock) {
++        let reference = block.reference();
++        if reference.round <= self.gc_round
++            || self.blocks.contains_key(&reference)
++            || self.pending.contains_key(&reference)
++        {
++            return;
++        }
++        let waiting = block.ancestors().iter().any(|ancestor| {
++            ancestor.round > self.gc_round && !self.blocks.contains_key(ancestor)
++        });
++        if waiting {
++            self.pending.insert(reference, block.clone());
++            return;
++        }
++        self.insert(block);
++        self.insert_ready_pending();
++    }
++
++    fn insert_ready_pending(&mut self) {
++        loop {
++            let ready = self
++                .pending
++                .iter()
++                .find(|(_, block)| {
++                    block.ancestors().iter().all(|ancestor| {
++                        ancestor.round <= self.gc_round || self.blocks.contains_key(ancestor)
++                    })
++                })
++                .map(|(reference, _)| *reference);
++            let Some(reference) = ready else {
++                return;
++            };
++            let block = self.pending.remove(&reference).unwrap();
++            self.insert(&block);
++        }
++    }
++
++    fn insert(&mut self, block: &VerifiedBlock) {
++        let reference = block.reference();
++        let author = block.author().value();
++        let own_transactions = block
++            .transactions()
++            .iter()
++            .filter_map(|tx| self.record_transaction(tx))
++            .collect::<Vec<_>>();
++        let mut summary = self.summarize(block.ancestors(), &own_transactions);
++        if summary.truncated_below > GENESIS_ROUND {
++            self.truncated_insertions += 1;
++        }
++        let own_prev = block
++            .ancestors()
++            .first()
++            .filter(|ancestor| ancestor.author == block.author() && ancestor.round != GENESIS_ROUND)
++            .copied();
++        if let Some(own_prev) = own_prev
++            && let Some(current) = summary.latest[author]
++            && current != own_prev
++        {
++            // Another branch of the author is in the history.
++            summary.forked[author] = true;
++        }
++        summary.latest[author] = Some(reference);
++
++        let previous = own_prev.and_then(|own_prev| self.blocks.get(&own_prev));
++        let stances_unknown = match (own_prev, previous) {
++            (Some(_), None) => true,
++            (_, Some(previous)) => previous.stances_unknown,
++            (None, None) => false,
++        };
++        let empty = BTreeSet::new();
++        let previous_txs = previous.map_or(&empty, |previous| previous.txs.as_ref());
++        let new_txs = summary
++            .txs
++            .difference(previous_txs)
++            .copied()
++            .collect::<Vec<_>>();
++        let entries = block
++            .snapper_object_stance_votes()
++            .iter()
++            .filter(|vote| vote.stance == SnapperObjectStance::Bottom)
++            .map(|vote| (vote.object, vote.reason))
++            .collect::<BTreeMap<_, _>>();
++        let stances = self.derive_stances(
++            previous.map(|previous| previous.stances.as_ref()),
++            &summary.txs,
++            &new_txs,
++            &entries,
++        );
++
++        let round = reference.round;
++        // A block whose author's stances are unknown or forked forms nothing.
++        let mut tx_certs = Vec::new();
++        let mut objects = BTreeSet::new();
++        if !stances_unknown && !summary.forked[author] {
++            for transaction in &summary.txs {
++                objects.extend(self.inputs(transaction).iter().copied());
++                if self.is_resolved_against(transaction) {
++                    continue;
++                }
++                if self.forms_tx_cert(&summary, round, author, &stances, *transaction) {
++                    tx_certs.push(*transaction);
++                }
++            }
++        }
++        let mut skip_certs = Vec::new();
++        let mut unlock_certs = Vec::new();
++        for object in objects {
++            if self.is_resolved(&object) {
++                continue;
++            }
++            let (unlock, skip) = self.bottom_stake(&summary, round, author, &stances, &object);
++            if unlock >= self.quorum() {
++                unlock_certs.push(object);
++            }
++            if skip >= self.quorum() {
++                skip_certs.push(object);
++            }
++        }
++        summary.certified.extend(tx_certs.iter().copied());
++
++        if self.latest_by_author[author].is_none_or(|latest| latest.round < round) {
++            self.latest_by_author[author] = Some(reference);
++        }
++        self.blocks.insert(
++            reference,
++            BlockState {
++                round,
++                own_prev,
++                latest: summary.latest,
++                forked: summary.forked,
++                truncated_below: summary.truncated_below,
++                stances_unknown,
++                txs: Arc::new(summary.txs),
++                stances: Arc::new(stances),
++                certified: Arc::new(summary.certified),
++                tx_certs: tx_certs.clone(),
++                unlock_certs,
++            },
++        );
++
++        // Direct decisions: blocks of 2f+1 validators each form a transaction
++        // certificate, or one block forms a skip certificate.
++        for transaction in tx_certs {
++            let Some(info) = self.txs.get_mut(&transaction) else {
++                continue;
++            };
++            info.cert_authors.insert(block.author());
++            let stake = info
++                .cert_authors
++                .iter()
++                .map(|author| self.context.committee.stake(*author))
++                .sum::<Stake>();
++            if stake >= self.direct_threshold() {
++                if self.txs[&transaction].requires_consensus {
++                    // Decided by the committed anchor that orders it.
++                } else if self.can_commit(&transaction) {
++                    if self.is_active(&transaction) {
++                        self.commit(transaction, SnapperResolutionPath::Fast, round);
++                    }
++                } else if self.inputs(&transaction).iter().any(|object| {
++                    self.decision(object)
++                        .is_some_and(|d| d != SnapperObjectDecision::Commit(transaction))
++                }) {
++                    // Blocks of 2f+1 validators certify a transaction whose
++                    // input was decided otherwise.
++                    note_conflicting_decision();
++                }
++            }
++        }
++        for object in skip_certs {
++            if !self.is_resolved(&object) {
++                self.release_with_evidence(object, reference, SnapperResolutionPath::Fast, round);
++            } else if matches!(self.decision(&object), Some(SnapperObjectDecision::Commit(_))) {
++                note_conflicting_decision();
++            }
++        }
++    }
++
++    // ----- Committed anchors -----
++
++    /// Applies the anchor rules on the blocks ordered up to `anchor`.
++    pub(crate) fn on_committed_anchor(
++        &mut self,
++        anchor: BlockRef,
++        committed_blocks: &[VerifiedBlock],
++    ) -> Vec<(SnapperObjectKey, SnapperObjectDecision)> {
++        let mut sorted = committed_blocks.to_vec();
++        sorted.sort_by_key(|block| block.round());
++        for block in &sorted {
++            self.add_block(block);
++        }
++        for block in &sorted {
++            let reference = block.reference();
++            if let Some(state) = self.blocks.get(&reference) {
++                self.ordered_certs.extend(state.tx_certs.iter().copied());
++                for object in &state.unlock_certs {
++                    self.ordered_unlock.entry(*object).or_insert(reference);
++                }
++            } else if reference.round > self.gc_round {
++                self.ordered_without_state += 1;
++            }
++            for transaction in block.transactions() {
++                let Some(id) = self.record_transaction(transaction) else {
++                    continue;
++                };
++                for object in self.inputs(&id).to_vec() {
++                    if !self.is_resolved(&object) {
++                        self.ordered_objects.insert(object);
++                        self.first_anchor_round.entry(object).or_insert(anchor.round);
++                    }
++                }
++            }
++        }
++
++        let mut changed = Vec::new();
++        for object in self.ordered_objects.clone() {
++            if self.is_resolved(&object) {
++                continue;
++            }
++            let certified = self
++                .spenders
++                .get(&object)
++                .into_iter()
++                .flatten()
++                .copied()
++                .filter(|tx| self.ordered_certs.contains(tx) && !self.is_resolved_against(tx))
++                .collect::<Vec<_>>();
++            if let Some(transaction) = certified.first().copied() {
++                if certified.len() > 1 {
++                    note_conflicting_decision();
++                }
++                self.commit(transaction, SnapperResolutionPath::CommittedAnchor, anchor.round);
++            } else if let Some(block) = self.ordered_unlock.get(&object).copied() {
++                self.release_with_evidence(
++                    object,
++                    block,
++                    SnapperResolutionPath::CommittedAnchor,
++                    anchor.round,
++                );
++            } else if let Some(timeout) = snapper_eval_timeout_rounds()
++                && anchor.round >= self.first_anchor_round[&object] + timeout
++            {
++                self.timed_out.insert(object);
++            }
++            if let Some(decision) = self.decision(&object) {
++                changed.push((object, decision));
++            }
++        }
++        self.ordered_certs.retain(|tx| self.txs.contains_key(tx));
++        changed
++    }
++
++    // ----- Proposals -----
++
++    /// Bottom entries for the block that this validator proposes in
++    /// `proposal_round` with `ancestors` and `transactions`. ACKs are implicit.
++    pub(crate) fn proposal_entries(
++        &mut self,
++        proposal_round: Round,
++        ancestors: &[BlockRef],
++        transactions: &[Transaction],
++    ) -> Vec<SnapperObjectStanceVote> {
++        let own = self.context.own_index;
++        let withholding = snapper_eval_withholding(own);
++        let own_transactions = transactions
++            .iter()
++            .filter_map(|tx| self.record_transaction(tx))
++            .collect::<Vec<_>>();
++        let summary = self.summarize(ancestors, &own_transactions);
++        let own_prev = ancestors
++            .first()
++            .filter(|ancestor| ancestor.author == own && ancestor.round != GENESIS_ROUND)
++            .copied();
++        let previous = own_prev.and_then(|own_prev| self.blocks.get(&own_prev));
++        let previous_stances = previous.map(|previous| previous.stances.clone());
++        let empty = BTreeSet::new();
++        let previous_txs = previous.map_or(&empty, |previous| previous.txs.as_ref());
++        let new_txs = summary
++            .txs
++            .difference(previous_txs)
++            .copied()
++            .collect::<Vec<_>>();
++
++        // A transaction that enters the history: ACK it on all of its inputs,
++        // or declare Bottom on every input on which the stance is none.
++        let mut entries = BTreeMap::new();
++        let before = self.derive_stances(previous_stances.as_deref(), &summary.txs, &[], &entries);
++        for transaction in &new_txs {
++            if self.is_resolved_against(transaction) {
++                continue;
++            }
++            let inputs = self.inputs(transaction).to_vec();
++            let sole = inputs
++                .iter()
++                .all(|object| self.spenders_in(&summary.txs, object) == 1);
++            let approves = withholding.is_none() && snapper_eval_approves(own, *transaction);
++            if sole && approves {
++                continue;
++            }
++            let reason = if sole {
++                SnapperBottomReason::Rejection
++            } else {
++                SnapperBottomReason::Conflict
++            };
++            for object in inputs {
++                let at_none = before
++                    .get(&object)
++                    .is_none_or(|stance| stance.stance == Stance::None);
++                if !self.is_resolved(&object) && at_none {
++                    entries.entry(object).or_insert(reason);
++                }
++            }
++        }
++
++        // Recovery: conflicted, timed out, or an input of a transaction that is
++        // resolved against.
++        let stances = self.derive_stances(
++            previous_stances.as_deref(),
++            &summary.txs,
++            &new_txs,
++            &entries,
++        );
++        let mut recovery = self.timed_out.clone();
++        for transaction in summary.txs.iter() {
++            let resolved_against = self.is_resolved_against(transaction);
++            for object in self.inputs(transaction) {
++                if self.is_resolved(object) {
++                    continue;
++                }
++                if resolved_against || self.spenders_in(&summary.txs, object) >= 2 {
++                    recovery.insert(*object);
++                }
++            }
++        }
++        let author = own.value();
++        for object in recovery {
++            if self.is_resolved(&object) {
++                continue;
++            }
++            let retract = match stances.get(&object).map(|stance| stance.stance) {
++                None | Some(Stance::None) => true,
++                Some(Stance::Bottom) => false,
++                Some(Stance::Tx(transaction)) => {
++                    self.is_resolved_against(&transaction)
++                        || !(summary.certified.contains(&transaction)
++                            || self.forms_tx_cert(
++                                &summary,
++                                proposal_round,
++                                author,
++                                &stances,
++                                transaction,
++                            ))
++                }
++            };
++            if retract {
++                // The recovery cause: a conflict at this block, else a timeout
++                // or a transaction resolved against on another input.
++                let reason = if self.spenders_in(&summary.txs, &object) >= 2 {
++                    SnapperBottomReason::Conflict
++                } else {
++                    SnapperBottomReason::Timeout
++                };
++                entries.entry(object).or_insert(reason);
++            }
++        }
++        entries
++            .into_iter()
++            .map(|(object, reason)| SnapperObjectStanceVote {
++                object,
++                stance: SnapperObjectStance::Bottom,
++                reason,
++            })
++            .collect()
++    }
++
++    // ----- Garbage collection -----
++
++    pub(crate) fn update_gc_round(&mut self, gc_round: Round) {
++        self.gc_round = gc_round;
++        // Blocks within `window` rounds of an insertable block stay readable.
++        let keep_from = gc_round.saturating_sub(self.window);
++        self.blocks.retain(|reference, _| reference.round >= keep_from);
++        self.insert_ready_pending();
++        self.pending.retain(|reference, _| reference.round > gc_round);
++
++        let prune_before = keep_from;
++        let pruned = self
++            .decisions
++            .iter()
++            .filter(|(_, (_, round))| *round < prune_before)
++            .map(|(object, _)| *object)
++            .collect::<Vec<_>>();
++        for object in pruned {
++            self.decisions.remove(&object);
++            let version = self.resolved_versions.entry(object.object_id).or_insert(0);
++            *version = (*version).max(object.version);
++        }
++        let inactive = self
++            .txs
++            .iter()
++            .filter(|(_, info)| {
++                info.inputs.iter().all(|object| {
++                    self.is_resolved(object) && !self.decisions.contains_key(object)
++                })
++            })
++            .map(|(tx, _)| *tx)
++            .collect::<Vec<_>>();
++        for transaction in inactive {
++            self.txs.remove(&transaction);
++        }
++        let observations_from = gc_round.saturating_sub(OBSERVATION_RETENTION_ROUNDS);
++        self.observations
++            .retain(|_, observation| observation.round >= observations_from);
++        self.abort_evidence
++            .retain(|_, (_, round)| *round >= observations_from);
++    }
++
++    // ----- Read-only hooks -----
++
++    pub(crate) fn decision_of(&self, object: &SnapperObjectKey) -> Option<SnapperObjectDecision> {
++        self.decision(object)
++    }
++
++    pub(crate) fn observation(
++        &self,
++        object: &SnapperObjectKey,
++    ) -> Option<SnapperResolutionObservation> {
++        self.observations.get(object).copied()
++    }
++
++    /// The decisions reached since the last call, in object order. A tracker
++    /// fed committed blocks only gives the same list for the same commit on
++    /// every validator. The local resolution time is left out because it
++    /// differs between validators.
++    pub(crate) fn take_commit_decisions(&mut self) -> Vec<SnapperCommitDecision> {
++        let mut objects = std::mem::take(&mut self.newly_resolved);
++        objects.sort();
++        objects.dedup();
++        objects
++            .into_iter()
++            .filter_map(|object| {
++                let observation = self.observations.get(&object)?;
++                let label = match observation.decision {
++                    SnapperObjectDecision::Commit(id) => {
++                        self.txs.get(&id).and_then(|info| info.label.clone())
++                    }
++                    SnapperObjectDecision::Release => None,
++                };
++                Some(SnapperCommitDecision {
++                    object,
++                    decision: observation.decision,
++                    path: observation.path,
++                    round: observation.round,
++                    label,
++                })
++            })
++            .collect()
++    }
++
++    pub(crate) fn abort_evidence(&self, object: &SnapperObjectKey) -> Option<SnapperAbortEvidence> {
++        self.abort_evidence.get(object).map(|(evidence, _)| evidence.clone())
++    }
++
++    pub(crate) fn own_stance(&self, object: &SnapperObjectKey) -> Option<SnapperObjectStance> {
++        let latest = self.latest_by_author[self.context.own_index.value()]?;
++        match self.blocks.get(&latest)?.stances.get(object)?.stance {
++            Stance::Tx(transaction) => Some(SnapperObjectStance::Transaction(transaction)),
++            Stance::Bottom => Some(SnapperObjectStance::Bottom),
++            Stance::None => None,
++        }
++    }
++
++    pub(crate) fn has_transaction_certificate(&self, transaction: SnapperTransactionId) -> bool {
++        self.txs
++            .get(&transaction)
++            .is_some_and(|info| !info.cert_authors.is_empty())
++    }
++
++    pub(crate) fn author_certificate_visible(
++        &self,
++        author: usize,
++        transaction: SnapperTransactionId,
++    ) -> bool {
++        self.latest_by_author
++            .get(author)
++            .copied()
++            .flatten()
++            .and_then(|latest| self.blocks.get(&latest))
++            .is_some_and(|state| state.certified.contains(&transaction))
++    }
++
++    /// Evaluation-only: sizes of the Snapper structures.
++    pub(crate) fn sizes(&self) -> Vec<(&'static str, usize)> {
++        let stance_entries = self
++            .blocks
++            .values()
++            .map(|state| state.stances.len())
++            .sum::<usize>();
++        let history_txs = self
++            .blocks
++            .values()
++            .map(|state| state.txs.len() + state.certified.len())
++            .sum::<usize>();
++        vec![
++            ("blocks", self.blocks.len()),
++            ("block_stance_entries", stance_entries),
++            ("block_history_tx_entries", history_txs),
++            ("pending", self.pending.len()),
++            ("txs", self.txs.len()),
++            ("spenders", self.spenders.len()),
++            ("decisions", self.decisions.len()),
++            ("resolved_versions", self.resolved_versions.len()),
++            ("ordered_certs", self.ordered_certs.len()),
++            ("ordered_unlock", self.ordered_unlock.len()),
++            ("abort_evidence", self.abort_evidence.len()),
++            ("ordered_objects", self.ordered_objects.len()),
++            ("first_anchor_round", self.first_anchor_round.len()),
++            ("timed_out", self.timed_out.len()),
++            ("observations", self.observations.len()),
++            ("truncated_insertions", self.truncated_insertions as usize),
++            ("ordered_without_state", self.ordered_without_state as usize),
++        ]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::block::{TestBlock, genesis_blocks};
++
++    /// The three patterns of Figure 1 of the paper, with n = 4 and f = 1.
++    /// Validators v1..v4 of the figure are authorities 0..3; round r is 1.
++    fn context(own: u32) -> Arc<Context> {
++        let (context, _) = Context::new_for_test(4);
++        Arc::new(context.with_authority_index(AuthorityIndex::new_for_test(own)))
++    }
++
++    fn object() -> SnapperObjectKey {
++        SnapperObjectKey {
++            object_id: [9; SNAPPER_OBJECT_ID_LENGTH],
++            version: 0,
++        }
++    }
++
++    fn transaction(salt: u8) -> Transaction {
++        Transaction::new(SnapperTransactionEnvelope::new(vec![object()], vec![salt; 8]).encode())
++    }
++
++    fn id(transaction: &Transaction) -> SnapperTransactionId {
++        SnapperTransactionEnvelope::transaction_id(transaction.data())
++    }
++
++    fn block(
++        round: Round,
++        author: u32,
++        ancestors: &[&VerifiedBlock],
++        transactions: Vec<Transaction>,
++        bottom: Option<SnapperBottomReason>,
++    ) -> VerifiedBlock {
++        let votes = bottom
++            .map(|reason| SnapperObjectStanceVote {
++                object: object(),
++                stance: SnapperObjectStance::Bottom,
++                reason,
++            })
++            .into_iter()
++            .collect();
++        VerifiedBlock::new_for_test(
++            TestBlock::new(round, author)
++                .set_ancestors(ancestors.iter().map(|b| b.reference()).collect())
++                .set_transactions(transactions)
++                .set_snapper_object_stance_votes(votes)
++                .build(),
++        )
++    }
++
++    fn genesis_round(transactions: Vec<(u32, Transaction)>) -> Vec<VerifiedBlock> {
++        let genesis = genesis_blocks(&context(0));
++        let genesis = genesis.iter().collect::<Vec<_>>();
++        (0..4)
++            .map(|author| {
++                let txs = transactions
++                    .iter()
++                    .filter(|(a, _)| *a == author)
++                    .map(|(_, tx)| tx.clone())
++                    .collect();
++                let mut ancestors = genesis.clone();
++                ancestors.rotate_left(author as usize);
++                block(1, author, &ancestors, txs, None)
++            })
++            .collect()
++    }
++
++    fn decision(tracker: &SnapperTracker) -> Option<(SnapperObjectDecision, SnapperResolutionPath)> {
++        tracker
++            .observation(&object())
++            .map(|observation| (observation.decision, observation.path))
++    }
++
++    #[test]
++    fn figure_1a_direct_commit() {
++        let tx = transaction(1);
++        let r1 = genesis_round(vec![(0, tx.clone())]);
++        let a11 = block(2, 0, &[&r1[0], &r1[1], &r1[2]], vec![], None);
++        let a12 = block(2, 1, &[&r1[1], &r1[0], &r1[2]], vec![], None);
++        let a13 = block(2, 2, &[&r1[2], &r1[0], &r1[3]], vec![], None);
++        let r2 = [&a11, &a12, &a13];
++        let a21 = block(3, 0, &r2, vec![], None);
++        let a22 = block(3, 1, &[&a12, &a11, &a13], vec![], None);
++        let a23 = block(3, 2, &[&a13, &a11, &a12], vec![], None);
++
++        let mut tracker = SnapperTracker::new(context(0));
++        for b in r1.iter().chain([&a11, &a12, &a13]) {
++            tracker.add_block(b);
++        }
++        // ACKs are implicit: v1 declares nothing for its round r+2 block.
++        let refs = r2.iter().map(|b| b.reference()).collect::<Vec<_>>();
++        assert!(tracker.proposal_entries(3, &refs, &[]).is_empty());
++        assert_eq!(
++            tracker.own_stance(&object()),
++            Some(SnapperObjectStance::Transaction(id(&tx)))
++        );
++
++        tracker.add_block(&a21);
++        assert_eq!(tracker.blocks[&a21.reference()].tx_certs, vec![id(&tx)]);
++        assert!(decision(&tracker).is_none());
++        tracker.add_block(&a22);
++        assert!(decision(&tracker).is_none());
++        tracker.add_block(&a23);
++        assert_eq!(
++            decision(&tracker),
++            Some((SnapperObjectDecision::Commit(id(&tx)), SnapperResolutionPath::Fast))
++        );
++    }
++
++    #[test]
++    fn figure_1b_direct_abort_from_one_skip_certificate() {
++        let tx = transaction(2);
++        let r1 = genesis_round(vec![(0, tx.clone())]);
++        let b11 = block(2, 0, &[&r1[0], &r1[1], &r1[2]], vec![], None);
++        let b12 = block(2, 1, &[&r1[1], &r1[0], &r1[2]], vec![], Some(SnapperBottomReason::Rejection));
++        let b13 = block(2, 2, &[&r1[2], &r1[0], &r1[3]], vec![], Some(SnapperBottomReason::Rejection));
++        let b14 = block(2, 3, &[&r1[3], &r1[0], &r1[2]], vec![], Some(SnapperBottomReason::Rejection));
++        let b21 = block(3, 0, &[&b11, &b12, &b13], vec![], None);
++        let b22 = block(3, 1, &[&b12, &b13, &b14], vec![], None);
++
++        let mut tracker = SnapperTracker::new(context(0));
++        for b in r1.iter().chain([&b11, &b12, &b13, &b14, &b21]) {
++            tracker.add_block(b);
++        }
++        assert!(decision(&tracker).is_none());
++        tracker.add_block(&b22);
++        assert_eq!(
++            decision(&tracker),
++            Some((SnapperObjectDecision::Release, SnapperResolutionPath::Fast))
++        );
++        let evidence = tracker.abort_evidence(&object()).unwrap();
++        assert_eq!(evidence.block, b22.reference());
++        let rejection = SnapperEvidence::Bottom {
++            reason: SnapperBottomReason::Rejection,
++            retracted: false,
++        };
++        assert_eq!(
++            evidence.validators,
++            vec![SnapperEvidence::Ack, rejection, rejection, rejection]
++        );
++    }
++
++    #[test]
++    fn figure_1c_bivalent_committed_anchor_decides() {
++        let tx = transaction(3);
++        let tx_prime = transaction(4);
++        let r1 = genesis_round(vec![(0, tx.clone()), (3, tx_prime.clone())]);
++        let c11 = block(2, 0, &[&r1[0], &r1[1], &r1[2]], vec![], None);
++        let c12 = block(2, 1, &[&r1[1], &r1[0], &r1[2]], vec![], None);
++        let c13 = block(2, 2, &[&r1[2], &r1[0], &r1[1]], vec![], None);
++        let c14 = block(2, 3, &[&r1[3], &r1[1], &r1[2]], vec![], None);
++        let c21 = block(3, 0, &[&c11, &c12, &c13], vec![], None);
++        let c22 = block(3, 1, &[&c12, &c11, &c14], vec![], Some(SnapperBottomReason::Conflict));
++        let c23 = block(3, 2, &[&c13, &c11, &c14], vec![], Some(SnapperBottomReason::Conflict));
++        let c24 = block(3, 3, &[&c14, &c12, &c13], vec![], Some(SnapperBottomReason::Conflict));
++        let c31 = block(4, 0, &[&c21, &c22, &c23], vec![], None);
++        let c32 = block(4, 1, &[&c22, &c23, &c24], vec![], None);
++        let c33 = block(4, 2, &[&c23, &c22, &c24], vec![], None);
++        let c34 = block(4, 3, &[&c24, &c22, &c23], vec![], None);
++        let anchor = block(5, 0, &[&c31, &c32, &c33], vec![], None);
++        let round2 = [&c11, &c12, &c13, &c14];
++
++        // The proposers compute the entries shown in the figure.
++        for (own, ancestors, retracts) in [
++            (0, [&c11, &c12, &c13], false),
++            (1, [&c12, &c11, &c14], true),
++            (2, [&c13, &c11, &c14], true),
++            (3, [&c14, &c12, &c13], true),
++        ] {
++            let mut tracker = SnapperTracker::new(context(own));
++            for b in r1.iter().chain(round2) {
++                tracker.add_block(b);
++            }
++            let refs = ancestors.iter().map(|b| b.reference()).collect::<Vec<_>>();
++            assert_eq!(!tracker.proposal_entries(3, &refs, &[]).is_empty(), retracts, "v{}", own + 1);
++        }
++
++        let all = r1
++            .iter()
++            .chain(round2)
++            .chain([&c21, &c22, &c23, &c24, &c31, &c32, &c33, &c34])
++            .cloned()
++            .collect::<Vec<_>>();
++        let mut tracker = SnapperTracker::new(context(0));
++        for b in &all {
++            tracker.add_block(b);
++        }
++        assert_eq!(tracker.blocks[&c21.reference()].tx_certs, vec![id(&tx)]);
++        for b in [&c32, &c33, &c34] {
++            assert_eq!(tracker.blocks[&b.reference()].unlock_certs, vec![object()]);
++        }
++        // Unlock votes are not skip votes, and one certificate block is not
++        // enough for a direct Commit.
++        assert!(decision(&tracker).is_none());
++        // v1 keeps its ACK: a certificate is visible to it.
++        let refs = [&c21, &c22, &c23].iter().map(|b| b.reference()).collect::<Vec<_>>();
++        assert!(tracker.proposal_entries(4, &refs, &[]).is_empty());
++
++        // An anchor that orders both kinds of certificate commits tx.
++        tracker.add_block(&anchor);
++        let mut ordered = all.clone();
++        ordered.push(anchor.clone());
++        tracker.on_committed_anchor(anchor.reference(), &ordered);
++        assert_eq!(
++            decision(&tracker),
++            Some((
++                SnapperObjectDecision::Commit(id(&tx)),
++                SnapperResolutionPath::CommittedAnchor
++            ))
++        );
++
++        // An anchor that orders only the unlock certificate releases the version.
++        let mut tracker = SnapperTracker::new(context(1));
++        for b in &all {
++            tracker.add_block(b);
++        }
++        let ordered = all
++            .iter()
++            .filter(|b| b.reference() != c21.reference() && b.round() < 4 || b.reference() == c32.reference())
++            .cloned()
++            .collect::<Vec<_>>();
++        tracker.on_committed_anchor(c32.reference(), &ordered);
++        assert_eq!(
++            decision(&tracker),
++            Some((SnapperObjectDecision::Release, SnapperResolutionPath::CommittedAnchor))
++        );
++    }
++
++    /// The three reason codes, as the proposer sets them.
++    #[test]
++    fn bottom_reason_codes() {
++        // Rejection: the predicate of v2 rejects the transaction.
++        let rejected = transaction(5);
++        crate::snapper::set_snapper_eval_config(crate::snapper::SnapperEvalConfig {
++            rejecting: [(id(&rejected), [1u32].into_iter().collect())]
++                .into_iter()
++                .collect(),
++            ..Default::default()
++        });
++        let r1 = genesis_round(vec![(0, rejected)]);
++        let mut tracker = SnapperTracker::new(context(1));
++        for b in &r1 {
++            tracker.add_block(b);
++        }
++        let refs = [&r1[1], &r1[0], &r1[2]].iter().map(|b| b.reference()).collect::<Vec<_>>();
++        let entries = tracker.proposal_entries(2, &refs, &[]);
++        assert_eq!(entries.len(), 1);
++        assert_eq!(entries[0].reason, SnapperBottomReason::Rejection);
++
++        // Conflict: v2 sees tx and tx' at its first block that touches the version.
++        let r1 = genesis_round(vec![(0, transaction(6)), (3, transaction(7))]);
++        let mut tracker = SnapperTracker::new(context(1));
++        for b in &r1 {
++            tracker.add_block(b);
++        }
++        let refs = [&r1[1], &r1[0], &r1[3]].iter().map(|b| b.reference()).collect::<Vec<_>>();
++        let entries = tracker.proposal_entries(2, &refs, &[]);
++        assert_eq!(entries[0].reason, SnapperBottomReason::Conflict);
++
++        // Timeout: v2 ACKed, the version timed out and no certificate is visible.
++        let r1 = genesis_round(vec![(0, transaction(8))]);
++        let ack = block(2, 1, &[&r1[1], &r1[0], &r1[2]], vec![], None);
++        let mut tracker = SnapperTracker::new(context(1));
++        for b in r1.iter().chain([&ack]) {
++            tracker.add_block(b);
++        }
++        assert!(matches!(
++            tracker.own_stance(&object()),
++            Some(SnapperObjectStance::Transaction(_))
++        ));
++        tracker.timed_out.insert(object());
++        let refs = [&ack, &r1[0], &r1[2]].iter().map(|b| b.reference()).collect::<Vec<_>>();
++        let entries = tracker.proposal_entries(3, &refs, &[]);
++        assert_eq!(entries[0].reason, SnapperBottomReason::Timeout);
++
++        // A Bottom entry: the version (32 + 8 bytes), the stance and the reason.
++        let size = bcs::to_bytes(&entries[0]).unwrap().len();
++        assert_eq!(size, SNAPPER_OBJECT_ID_LENGTH + 8 + 1 + 1);
++    }
++
++    /// Figure 1(c) without the certificate of v1: v2, v3 and v4 retract after
++    /// the conflict and an anchor orders their unlock certificate.
++    #[test]
++    fn anchor_abort_evidence_shows_retracted_acks() {
++        let r1 = genesis_round(vec![(0, transaction(9)), (3, transaction(10))]);
++        let c11 = block(2, 0, &[&r1[0], &r1[1], &r1[2]], vec![], None);
++        let c12 = block(2, 1, &[&r1[1], &r1[0], &r1[2]], vec![], None);
++        let c13 = block(2, 2, &[&r1[2], &r1[0], &r1[1]], vec![], None);
++        let c14 = block(2, 3, &[&r1[3], &r1[1], &r1[2]], vec![], None);
++        let conflict = Some(SnapperBottomReason::Conflict);
++        let c22 = block(3, 1, &[&c12, &c11, &c14], vec![], conflict);
++        let c23 = block(3, 2, &[&c13, &c11, &c14], vec![], conflict);
++        let c24 = block(3, 3, &[&c14, &c12, &c13], vec![], conflict);
++        let c32 = block(4, 1, &[&c22, &c23, &c24], vec![], None);
++        let ordered = r1
++            .iter()
++            .chain([&c11, &c12, &c13, &c14, &c22, &c23, &c24, &c32])
++            .cloned()
++            .collect::<Vec<_>>();
++        let mut tracker = SnapperTracker::new(context(2));
++        tracker.on_committed_anchor(c32.reference(), &ordered);
++        let evidence = tracker.abort_evidence(&object()).unwrap();
++        assert_eq!(evidence.path, SnapperResolutionPath::CommittedAnchor);
++        let retracted = SnapperEvidence::Bottom {
++            reason: SnapperBottomReason::Conflict,
++            retracted: true,
++        };
++        assert_eq!(
++            evidence.validators,
++            vec![SnapperEvidence::Ack, retracted, retracted, retracted]
++        );
++    }
++}

@@ -1,0 +1,63 @@
+{
+ "name": "test fixture for c1_report_tests.py",
+ "workload": {
+  "kind": "owned_transfer",
+  "contention": "none: every transaction spends its own owned coin and its own gas coin; no shared object; no conflicting transaction",
+  "arrival": "open loop, Poisson, schedule fixed before the run by c1_schedule.py",
+  "client": "the lifecycle client with --driver; the end event is effects certified by a quorum and seen by the client"
+ },
+ "ladder_rates_tps": [
+  10,
+  20,
+  50,
+  100,
+  200,
+  400
+ ],
+ "warmup_s": 30,
+ "measure_s": 120,
+ "drain_s": 60,
+ "seeds": [
+  101,
+  102,
+  103,
+  104,
+  105
+ ],
+ "invalid_run": [
+  "any validator disagreement",
+  "any panic",
+  "any refused or unaccounted transaction",
+  "a load generator that does not reach the offered rate by itself",
+  "a host that is not idle at the start",
+  "a binary whose hash differs from this file"
+ ],
+ "baseline_arm": "upstream",
+ "generator_lag_p99_ms_max": 20,
+ "generator_lag_max_ms": 200,
+ "topology": {
+  "validators": 4,
+  "host": "one machine, loopback"
+ },
+ "arms": [
+  {
+   "id": "upstream",
+   "role": "test arm",
+   "binaries": {
+    "sui": "dc59a4de372b0eaff49e16eb55dd4b7b540eea724e231cdc0e8db98b2e59021a",
+    "sui-node": "b2193cf9dbd0ea4e9c991d11d4c02ffd333f31b29c03258fa4384c479b7b5482"
+   },
+   "env": {}
+  },
+  {
+   "id": "same_revision_control",
+   "role": "test arm",
+   "binaries": {
+    "sui": "455e50605f775885b3d66054152e93a1c4bb1156763ede1617163110e5f46b39",
+    "sui-node": "96f37ad433ac92f3df05762ca6518fdca85d19661e2c5c41f1808daed5c8da45"
+   },
+   "env": {}
+  }
+ ],
+ "note": "Synthetic hashes. Used only by c1_report_tests.py."
+}

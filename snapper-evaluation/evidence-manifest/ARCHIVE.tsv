@@ -1,0 +1,6 @@
+file	snapper-evaluation-evidence-v1.tar.gz
+size_bytes	147765573
+sha256	04275ecc0d5abfff01536d5b85ac8e58c87e8ae2724706a023a6a952fc586f1f
+files	365
+contents	reduced copy of the original run records: client records, schedules, run metadata, reports, shutdown status, observer validator logs, public run configuration
+edits	see evidence/SANITISATION.json inside the archive

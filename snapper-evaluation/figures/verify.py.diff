@@ -1,0 +1,65 @@
+# Complete difference between the script that produced the published figures (original/verify.py) and verify.py in this directory. Internal directory names on removed lines are replaced by <internal-dir>.
+--- original/verify.py	2026-12-20 15:48:16
++++ figures/verify.py	2026-12-20 20:39:18
+@@ -2,15 +2,16 @@
+ import csv, gzip, json, statistics as st, re, hashlib, datetime, math
+ from collections import defaultdict,Counter
+ assert __debug__
++import os
+ root=Path(__file__).resolve().parent
+-results=root.parent
+-orig=results/'<internal-dir>'
+-base=results/'<internal-dir>'
+-retry=results/'<internal-dir>'
+-obs=results/'<internal-dir>'
++results=Path(os.environ.get('SNAPPER_EVIDENCE',root.parent/'evidence'))
++orig=root.parent/'data'/'figure-inputs'
++base=results/'baseline'
++retry=base
++obs=results/'observer'
+ def read(p):return json.loads(p.read_bytes())
+ def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+-def csvdata(f):return list(csv.DictReader((orig/'data'/f).open()))
++def csvdata(f):return list(csv.DictReader((orig/f).open()))
+ def save(f,rows):
+  with (root/'internal'/f).open('w') as out:
+   w=csv.DictWriter(out,fieldnames=rows[0].keys()); w.writeheader();w.writerows(rows)
+@@ -26,19 +27,21 @@
+ for line in (orig/'SHA256SUMS').read_text().splitlines():
+  h,f=line.split(None,1); assert sha(orig/f)==h,f
+ print('Original figure package checksums verified.')
+-cfg=results/'<internal-dir>/config.json'
++cfg=results/'config.baseline.json'
++san=read(results/'SANITISATION.json')
++assert sha(cfg)==san['sanitised_config_sha256']
+ runs=csvdata('per_run.csv')
+ assert len(runs)==31==len({r['run'] for r in runs})
+ metrics=[];clients=set(); recorded=[];allcount=0;outside=0
+ for r in runs:
+  seed=int(r['seed']); rate=int(r['rate_tps']); valid=r['valid']=='True'
+- folder=(retry/'evidence/rerun/bundles' if 'rerun' in r['run'] else base/'evidence/series/bundles')/r['run']
++ folder=(retry/'rerun/bundles' if 'rerun' in r['run'] else base/'series/bundles')/r['run']
+  m=read(folder/'run_meta.json');verify_meta(read(folder/'meta.json'));checkouts(folder,valid)
+  assert m['arm']=='upstream' and m['rate_tps']==rate and m['seed']==seed
+- assert m['config_sha256']==sha(cfg) and m['binaries']==read(cfg)['arms'][0]['binaries']
++ assert m['config_sha256']==san['original_config_sha256'] and m['binaries']==read(cfg)['arms'][0]['binaries']
+  clients.add(m['client'])
+  if (seed,rate)==(103,10): recorded.append({k:v for k,v in m.items() if k!='start_epoch'})
+- sch=base/f'series_schedules/seed{seed}_rate{rate}/schedule.jsonl'
++ sch=base/f'schedules/seed{seed}_rate{rate}/schedule.jsonl'
+  assert sha(sch)==m['schedule_sha256']
+  s=list(map(json.loads,sch.open()))
+  with gzip.open(folder/'transactions.jsonl.gz') as f:tx=sorted(map(json.loads,f),key=lambda x:x['index'])
+@@ -81,10 +84,10 @@
+ print('max deviation, %',max(abs(r['tps']/r['rate']-1) for r in rates)*100)
+ rows=[]
+ for run,sch in [('mix_observe_shared','sched_mix'),('allmixed_observe_shared','sched_allmixed')]:
+- folder=obs/'evidence/smoke5/runs5'/run
++ folder=obs/'runs'/run
+  checkouts(folder,True)
+  meta=read(folder/'client/meta.json');verify_meta(meta)
+- schedule=obs/'smoke'/sch/'schedule.jsonl'
++ schedule=obs/'schedules'/sch/'schedule.jsonl'
+  assert sha(schedule)==read(folder/'run_meta.json')['schedule_sha256']
+  sched=list(map(json.loads,schedule.open()))
+  times=defaultdict(dict)

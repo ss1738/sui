@@ -1,0 +1,13 @@
+run,tx_class,endpoint,n,p50_ms,p95_ms,max_ms
+mix_observe_shared,mixed,certificate,147,136.179,159.265,161.696
+mix_observe_shared,mixed,ordered,147,172.818,212.264,218.73
+mix_observe_shared,mixed,ordered_minus_certificate,147,54.17,57.424,59.266
+mix_observe_shared,owned,certificate,291,133.463,158.526,161.611
+mix_observe_shared,owned,ordered,291,174.291,212.174,217.283
+mix_observe_shared,owned,ordered_minus_certificate,291,54.07,57.349,59.284
+mix_observe_shared,shared,certificate,136,135.09,160.21,163.096
+mix_observe_shared,shared,ordered,136,178.255,214.181,219.474
+mix_observe_shared,shared,ordered_minus_certificate,136,54.59,57.521,59.271
+allmixed_observe_shared,mixed,certificate,604,134.434,159.465,163.354
+allmixed_observe_shared,mixed,ordered,604,178.776,216.511,223.853
+allmixed_observe_shared,mixed,ordered_minus_certificate,604,55.647,60.358,62.667
