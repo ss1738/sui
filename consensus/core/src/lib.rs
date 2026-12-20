@@ -36,6 +36,12 @@ mod peers_pool;
 mod proposer;
 mod round_prober;
 mod round_tracker;
+pub mod snapper;
+mod snapper_delivery;
+mod snapper_evidence;
+mod snapper_observer;
+mod snapper_record;
+mod snapper_tracker;
 mod stake_aggregator;
 pub mod storage;
 mod subscriber;
@@ -48,6 +54,8 @@ mod universal_committer;
 
 /// Consensus test utilities.
 mod commit_test_fixture;
+#[cfg(test)]
+mod evaluation;
 #[cfg(test)]
 mod test_dag;
 mod test_dag_builder;
@@ -72,6 +80,10 @@ pub use commit_consumer::{CommitConsumerArgs, CommitProgress, ConsumerMonitor, P
 pub use context::Clock;
 pub use metrics::Metrics;
 pub use network::RandomnessSignatureHandler;
+pub use snapper_observer::{
+    SnapperDecisionSink, SnapperRegistrar, SnapperRegistration, register_snapper_decision_sink,
+    register_snapper_observation, replay_snapper_observation,
+};
 pub use transaction::{
     BlockStatus, ClientError, LimitReached, Priority, TransactionClient, TransactionPool,
     TransactionVerifier, ValidationError,

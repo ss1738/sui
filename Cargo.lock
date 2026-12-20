@@ -3694,6 +3694,7 @@ dependencies = [
  "rstest",
  "rustls",
  "serde",
+ "serde_json",
  "shared-crypto",
  "strum_macros 0.27.1",
  "sui-http",

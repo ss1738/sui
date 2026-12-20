@@ -555,7 +555,8 @@ impl Proposer for ValidatorProposer {
             .write()
             .take_commit_votes(MAX_COMMIT_VOTES_PER_BLOCK);
 
-        let (transaction_votes, transaction_votes_cutoff_round) =
+        // BlockV3 has no field for Snapper stances, so they are lost under v3.
+        let (transaction_votes, transaction_votes_cutoff_round, snapper_object_stance_votes) =
             if self.context.protocol_config.transaction_voting_enabled() {
                 let (new_causal_history, mut cutoff_round) = {
                     let mut dag_state = self.dag_state.write();
@@ -569,6 +570,16 @@ impl Proposer for ValidatorProposer {
                         .collect();
                     (new_causal_history, cutoff_round)
                 };
+                let snapper_object_stance_votes =
+                    self.transaction_vote_tracker.get_snapper_stance_votes(
+                        clock_round,
+                        &ancestors
+                            .iter()
+                            .map(|ancestor| ancestor.reference())
+                            .collect::<Vec<_>>(),
+                        &new_causal_history,
+                        &transactions,
+                    );
                 let vote_targets = new_causal_history
                     .into_iter()
                     .filter(|block_ref| block_ref.round > cutoff_round)
@@ -599,9 +610,9 @@ impl Proposer for ValidatorProposer {
                             .map(|votes| votes.rejects.len())
                             .sum::<usize>() as f64,
                     );
-                (transaction_votes, cutoff_round)
+                (transaction_votes, cutoff_round, snapper_object_stance_votes)
             } else {
-                (vec![], self.dag_state.read().gc_round())
+                (vec![], self.dag_state.read().gc_round(), vec![])
             };
 
         // Create the block.
@@ -627,6 +638,7 @@ impl Proposer for ValidatorProposer {
                 ancestors.iter().map(|b| b.reference()).collect(),
                 transactions,
                 transaction_votes,
+                snapper_object_stance_votes,
                 commit_votes,
                 vec![],
             ))

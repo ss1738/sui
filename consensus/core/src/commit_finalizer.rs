@@ -166,6 +166,11 @@ impl CommitFinalizer {
                 // Commit metadata and uncommitted blocks can be persisted more lazily because they are recoverable.
                 // But for simplicity, all unpersisted commits and blocks are flushed to storage.
                 dag_state.flush();
+                drop(dag_state);
+                // After the flush, so that an observed result is a stored one.
+                for commit in &finalized_commits {
+                    self.transaction_vote_tracker.observe_finalized(commit);
+                }
             }
             for commit in finalized_commits {
                 if let Err(e) = self.commit_sender.send(commit) {

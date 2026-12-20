@@ -8,6 +8,7 @@ use crate::consensus_transaction_pool::{
 };
 use crate::consensus_validator::SuiTxValidator;
 use crate::mysticeti_adapter::LazyMysticetiClient;
+use crate::snapper_observation::enable_snapper_observation_from_env;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use consensus_config::{
@@ -404,6 +405,7 @@ impl ConsensusManager {
             );
         }
 
+        enable_snapper_observation_from_env();
         let authority = ConsensusAuthority::start(
             NetworkType::Tonic,
             epoch_store.epoch_start_config().epoch_start_timestamp_ms(),

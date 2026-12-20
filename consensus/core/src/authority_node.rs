@@ -42,6 +42,9 @@ use crate::{
     peers_pool::PeersPool,
     round_prober::{RoundProber, RoundProberHandle},
     round_tracker::RoundTracker,
+    snapper::{
+        SnapperObjectKey, SnapperObjectStance, SnapperResolutionObservation, SnapperTransactionId,
+    },
     storage::rocksdb_store::RocksDBStore,
     subscriber::Subscriber,
     synchronizer::{Synchronizer, SynchronizerHandle},
@@ -127,6 +130,66 @@ impl ConsensusAuthority {
         }
     }
 
+    /// Evaluation hook used by the cross-layer Snapper benchmark.
+    ///
+    /// Read-only: this does not affect consensus behavior.
+    pub fn snapper_resolution_observation(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperResolutionObservation> {
+        match self {
+            Self::WithTonic(authority) => authority.snapper_resolution_observation(object),
+        }
+    }
+
+    /// Evaluation-only read-only hook.
+    pub fn snapper_own_stance(&self, object: &SnapperObjectKey) -> Option<SnapperObjectStance> {
+        match self {
+            Self::WithTonic(authority) => authority.snapper_own_stance(object),
+        }
+    }
+
+    /// Evaluation-only read-only hook.
+    pub fn snapper_has_transaction_certificate(&self, transaction: SnapperTransactionId) -> bool {
+        match self {
+            Self::WithTonic(authority) => {
+                authority.snapper_has_transaction_certificate(transaction)
+            }
+        }
+    }
+
+    /// Evaluation-only: whether an author's latest DAG branch sees the tx certificate.
+    pub fn snapper_author_certificate_visible(
+        &self,
+        author: usize,
+        transaction: SnapperTransactionId,
+    ) -> bool {
+        match self {
+            Self::WithTonic(authority) => {
+                authority.snapper_author_certificate_visible(author, transaction)
+            }
+        }
+    }
+
+    /// Evaluation-only: the stances behind a decided Abort.
+    pub fn snapper_abort_evidence(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<crate::snapper::SnapperAbortEvidence> {
+        match self {
+            Self::WithTonic(authority) => {
+                authority.transaction_vote_tracker.snapper_abort_evidence(object)
+            }
+        }
+    }
+
+    /// Evaluation-only: sizes of the Snapper structures.
+    pub fn snapper_sizes(&self) -> Vec<(&'static str, usize)> {
+        match self {
+            Self::WithTonic(authority) => authority.transaction_vote_tracker.snapper_sizes(),
+        }
+    }
+
     pub fn store(&self) -> Arc<RocksDBStore> {
         match self {
             Self::WithTonic(authority) => authority.store(),
@@ -168,6 +231,7 @@ where
     context: Arc<Context>,
     start_time: Instant,
     transaction_client: Arc<TransactionClient>,
+    transaction_vote_tracker: TransactionVoteTracker,
     synchronizer: Arc<SynchronizerHandle>,
     store: Arc<RocksDBStore>,
     // Only use for verification and logging during shutdown.
@@ -570,6 +634,7 @@ where
             context,
             start_time,
             transaction_client: Arc::new(tx_client),
+            transaction_vote_tracker,
             synchronizer,
             store,
             dag_state: Arc::downgrade(&dag_state),
@@ -598,6 +663,7 @@ where
             subscriber,
             observer_service,
             mut network_manager,
+            transaction_vote_tracker,
         } = self;
 
         info!(
@@ -625,6 +691,7 @@ where
             .observe(start_time.elapsed().as_secs_f64());
 
         drop((
+            transaction_vote_tracker,
             context,
             transaction_client,
             synchronizer,
@@ -658,6 +725,38 @@ where
 
     pub(crate) fn transaction_client(&self) -> Arc<TransactionClient> {
         self.transaction_client.clone()
+    }
+
+    pub(crate) fn snapper_resolution_observation(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperResolutionObservation> {
+        self.transaction_vote_tracker
+            .snapper_resolution_observation(object)
+    }
+
+    pub(crate) fn snapper_own_stance(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperObjectStance> {
+        self.transaction_vote_tracker.snapper_own_stance(object)
+    }
+
+    pub(crate) fn snapper_has_transaction_certificate(
+        &self,
+        transaction: SnapperTransactionId,
+    ) -> bool {
+        self.transaction_vote_tracker
+            .snapper_has_transaction_certificate(transaction)
+    }
+
+    pub(crate) fn snapper_author_certificate_visible(
+        &self,
+        author: usize,
+        transaction: SnapperTransactionId,
+    ) -> bool {
+        self.transaction_vote_tracker
+            .snapper_author_certificate_visible(author, transaction)
     }
 
     pub(crate) fn store(&self) -> Arc<RocksDBStore> {

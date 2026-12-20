@@ -20,6 +20,7 @@ use crate::{
     context::Context,
     ensure,
     error::{ConsensusError, ConsensusResult},
+    snapper::SnapperObjectStanceVote,
 };
 
 pub(crate) const GENESIS_ROUND: Round = 0;
@@ -87,6 +88,9 @@ pub trait BlockAPI {
 
     /// Votes on if a transaction should be accepted or rejected.
     fn transaction_votes(&self) -> &[BlockTransactionVotes];
+
+    /// Snapper object-level stance changes carried by this block.
+    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote];
 
     /// Highest round for which this block does not carry implicit accept votes.
     /// V1 and V2 use the genesis round because they have no cutoff.
@@ -184,6 +188,10 @@ impl BlockAPI for BlockV1 {
         &[]
     }
 
+    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
+        &[]
+    }
+
     fn transaction_votes_cutoff_round(&self) -> Round {
         GENESIS_ROUND
     }
@@ -206,6 +214,7 @@ pub(crate) struct BlockV2 {
     ancestors: Vec<BlockRef>,
     transactions: Vec<Transaction>,
     transaction_votes: Vec<BlockTransactionVotes>,
+    snapper_object_stance_votes: Vec<SnapperObjectStanceVote>,
     commit_votes: Vec<CommitVote>,
     misbehavior_reports: Vec<MisbehaviorReport>,
 }
@@ -219,6 +228,7 @@ impl BlockV2 {
         ancestors: Vec<BlockRef>,
         transactions: Vec<Transaction>,
         transaction_votes: Vec<BlockTransactionVotes>,
+        snapper_object_stance_votes: Vec<SnapperObjectStanceVote>,
         commit_votes: Vec<CommitVote>,
         misbehavior_reports: Vec<MisbehaviorReport>,
     ) -> BlockV2 {
@@ -230,6 +240,7 @@ impl BlockV2 {
             ancestors,
             transactions,
             transaction_votes,
+            snapper_object_stance_votes,
             commit_votes,
             misbehavior_reports,
         }
@@ -244,6 +255,7 @@ impl BlockV2 {
             ancestors: vec![],
             transactions: vec![],
             transaction_votes: vec![],
+            snapper_object_stance_votes: vec![],
             commit_votes: vec![],
             misbehavior_reports: vec![],
         }
@@ -285,6 +297,10 @@ impl BlockAPI for BlockV2 {
 
     fn transaction_votes(&self) -> &[BlockTransactionVotes] {
         &self.transaction_votes
+    }
+
+    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
+        &self.snapper_object_stance_votes
     }
 
     fn transaction_votes_cutoff_round(&self) -> Round {
@@ -393,6 +409,10 @@ impl BlockAPI for BlockV3 {
 
     fn transaction_votes(&self) -> &[BlockTransactionVotes] {
         &self.transaction_votes
+    }
+
+    fn snapper_object_stance_votes(&self) -> &[SnapperObjectStanceVote] {
+        &[]
     }
 
     fn transaction_votes_cutoff_round(&self) -> Round {
@@ -771,6 +791,14 @@ impl TestBlock {
         self
     }
 
+    pub(crate) fn set_snapper_object_stance_votes(
+        mut self,
+        votes: Vec<SnapperObjectStanceVote>,
+    ) -> Self {
+        self.block.snapper_object_stance_votes = votes;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn set_commit_votes(mut self, commit_votes: Vec<CommitVote>) -> Self {
         self.block.commit_votes = commit_votes;
@@ -879,6 +907,92 @@ mod tests {
             assert_eq!(block.author().value(), i);
             assert_eq!(block.round(), 0);
             assert_eq!(block.timestamp_ms(), TIMESTAMP_MS);
+        }
+    }
+
+    /// The field list of `BlockV2` as it is serialized by the unmodified upstream release.
+    #[derive(serde::Serialize)]
+    struct UpstreamBlockV2<'a> {
+        epoch: consensus_config::Epoch,
+        round: consensus_types::block::Round,
+        author: consensus_config::AuthorityIndex,
+        timestamp_ms: consensus_types::block::BlockTimestampMs,
+        ancestors: &'a [consensus_types::block::BlockRef],
+        transactions: &'a [crate::block::Transaction],
+        transaction_votes: &'a [crate::block::BlockTransactionVotes],
+        commit_votes: &'a [crate::commit::CommitVote],
+        misbehavior_reports: &'a [crate::block::MisbehaviorReport],
+    }
+
+    #[test]
+    fn test_blockv2_snapper_field_serialized_size() {
+        use consensus_types::block::BlockRef;
+
+        use crate::{
+            block::Transaction,
+            snapper::{
+                SnapperBottomReason, SnapperObjectKey, SnapperObjectStance, SnapperObjectStanceVote,
+            },
+        };
+
+        let ancestors = (0..4)
+            .map(|i| BlockRef {
+                round: 9,
+                author: consensus_config::AuthorityIndex::new_for_test(i),
+                digest: consensus_types::block::BlockDigest::MIN,
+            })
+            .collect::<Vec<_>>();
+        let transactions = (0..100)
+            .map(|i| Transaction::new(vec![i as u8; 350]))
+            .collect::<Vec<_>>();
+        let vote = SnapperObjectStanceVote {
+            object: SnapperObjectKey {
+                object_id: [7; 32],
+                version: 3,
+            },
+            stance: SnapperObjectStance::Bottom,
+            reason: SnapperBottomReason::Conflict,
+        };
+        let vote_bytes = bcs::to_bytes(&vote).unwrap().len();
+
+        let sizes = [0usize, 1, 3, 100]
+            .into_iter()
+            .map(|count| {
+                let block = TestBlock::new(10, 2)
+                    .set_ancestors_raw(ancestors.clone())
+                    .set_transactions(transactions.clone())
+                    .set_snapper_object_stance_votes(vec![vote; count])
+                    .build();
+                let signed = SignedBlock::new(block.clone(), &Context::new_for_test(4).1[2].1)
+                    .expect("signing");
+                let upstream = bcs::to_bytes(&(
+                    1u8,
+                    UpstreamBlockV2 {
+                        epoch: block.epoch(),
+                        round: block.round(),
+                        author: block.author(),
+                        timestamp_ms: block.timestamp_ms(),
+                        ancestors: block.ancestors(),
+                        transactions: block.transactions(),
+                        transaction_votes: block.transaction_votes(),
+                        commit_votes: block.commit_votes(),
+                        misbehavior_reports: block.misbehavior_reports(),
+                    },
+                ))
+                .unwrap()
+                .len();
+                let ported = bcs::to_bytes(&block).unwrap().len();
+                let signed_len = bcs::to_bytes(&signed).unwrap().len();
+                (count, upstream, ported, signed_len)
+            })
+            .collect::<Vec<_>>();
+
+        for (count, upstream, ported, signed_len) in &sizes {
+            // One byte for the length of the new field plus the entries it holds.
+            assert_eq!(*ported, upstream + 1 + count * vote_bytes);
+            println!(
+                "SNAPPER_BLOCKV2_SIZE stance_votes={count} upstream_bytes={upstream} ported_bytes={ported} signed_bytes={signed_len} vote_bytes={vote_bytes}"
+            );
         }
     }
 }

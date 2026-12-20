@@ -11,10 +11,17 @@ use tracing::info;
 
 use crate::{
     BlockAPI as _, VerifiedBlock,
-    block::{BlockTransactionVotes, GENESIS_ROUND},
+    block::{BlockTransactionVotes, GENESIS_ROUND, Transaction},
     block_verifier::BlockVerifier,
+    commit::CommittedSubDag,
     context::Context,
     dag_state::DagState,
+    snapper::{
+        SnapperAbortEvidence, SnapperObjectDecision, SnapperObjectKey, SnapperObjectStance, SnapperObjectStanceVote,
+        SnapperResolutionObservation, SnapperTransactionId,
+    },
+    snapper_observer::SnapperObserver,
+    snapper_tracker::SnapperTracker,
     stake_aggregator::{QuorumThreshold, StakeAggregator},
 };
 
@@ -43,8 +50,10 @@ impl TransactionVoteTracker {
         block_verifier: Arc<dyn BlockVerifier>,
         dag_state: Arc<RwLock<DagState>>,
     ) -> Self {
+        let mut state = VoteTrackerState::new(context.clone());
+        state.observer = SnapperObserver::start(context, dag_state.read().store());
         Self {
-            vote_tracker_state: Arc::new(RwLock::new(VoteTrackerState::new(context))),
+            vote_tracker_state: Arc::new(RwLock::new(state)),
             block_verifier,
             dag_state,
         }
@@ -166,6 +175,101 @@ impl TransactionVoteTracker {
         votes
     }
 
+    /// Bottom entries for the block being proposed. ACKs are implicit.
+    pub(crate) fn get_snapper_stance_votes(
+        &self,
+        proposal_round: Round,
+        proposal_parents: &[BlockRef],
+        _block_refs: &[BlockRef],
+        current_transactions: &[Transaction],
+    ) -> Vec<SnapperObjectStanceVote> {
+        self.vote_tracker_state.write().snapper.proposal_entries(
+            proposal_round,
+            proposal_parents,
+            current_transactions,
+        )
+    }
+
+    /// Passes a commit to the Snapper observer, if one is enabled.
+    pub(crate) fn observe_commit(&self, commit: &CommittedSubDag) {
+        if let Some(observer) = &self.vote_tracker_state.read().observer {
+            observer.commit(commit);
+        }
+    }
+
+    /// Passes a finalized commit to the Snapper observer, if one is enabled.
+    pub(crate) fn observe_finalized(&self, commit: &CommittedSubDag) {
+        if let Some(observer) = &self.vote_tracker_state.read().observer {
+            observer.finalized(commit);
+        }
+    }
+
+    /// Applies the Snapper anchor rules to a committed Mysticeti leader.
+    pub(crate) fn resolve_snapper_committed_anchor(
+        &self,
+        anchor: BlockRef,
+        committed_blocks: &[VerifiedBlock],
+    ) -> Vec<(SnapperObjectKey, SnapperObjectDecision)> {
+        self.vote_tracker_state
+            .write()
+            .snapper
+            .on_committed_anchor(anchor, committed_blocks)
+    }
+
+    pub fn snapper_decision(&self, object: &SnapperObjectKey) -> Option<SnapperObjectDecision> {
+        self.vote_tracker_state.read().snapper.decision_of(object)
+    }
+
+    pub(crate) fn snapper_resolution_observation(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperResolutionObservation> {
+        self.vote_tracker_state.read().snapper.observation(object)
+    }
+
+    pub(crate) fn snapper_own_stance(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperObjectStance> {
+        self.vote_tracker_state.read().snapper.own_stance(object)
+    }
+
+    pub(crate) fn snapper_has_transaction_certificate(
+        &self,
+        transaction: SnapperTransactionId,
+    ) -> bool {
+        self.vote_tracker_state
+            .read()
+            .snapper
+            .has_transaction_certificate(transaction)
+    }
+
+    /// Evaluation-only: whether the latest block authored by `author` has
+    /// `transaction` certified in its causal history.
+    pub(crate) fn snapper_author_certificate_visible(
+        &self,
+        author: usize,
+        transaction: SnapperTransactionId,
+    ) -> bool {
+        self.vote_tracker_state
+            .read()
+            .snapper
+            .author_certificate_visible(author, transaction)
+    }
+
+    /// Evaluation-only: the stances behind a decided Abort.
+    pub(crate) fn snapper_abort_evidence(
+        &self,
+        object: &SnapperObjectKey,
+    ) -> Option<SnapperAbortEvidence> {
+        self.vote_tracker_state.read().snapper.abort_evidence(object)
+    }
+
+    /// Evaluation-only: sizes of the Snapper structures.
+    pub(crate) fn snapper_sizes(&self) -> Vec<(&'static str, usize)> {
+        self.vote_tracker_state.read().snapper.sizes()
+    }
+
     /// Retrieves transactions in the block that have received reject votes, and the total stake of the votes.
     /// TransactionIndex not included in the output has no reject votes.
     /// Returns None if no information is found for the block.
@@ -216,11 +320,19 @@ struct VoteTrackerState {
 
     // Highest round where blocks are GC'ed.
     gc_round: Round,
+
+    // Snapper votes, certificates and decisions.
+    snapper: SnapperTracker,
+
+    // Research-only shadow trackers, which are never read by this state.
+    observer: Option<SnapperObserver>,
 }
 
 impl VoteTrackerState {
     fn new(context: Arc<Context>) -> Self {
         Self {
+            snapper: SnapperTracker::new(context.clone()),
+            observer: None,
             context,
             votes: BTreeMap::new(),
             gc_round: GENESIS_ROUND,
@@ -241,6 +353,11 @@ impl VoteTrackerState {
         if voted_block.round() <= self.gc_round {
             // Ignore the block and own votes, since they are outside of vote tracker GC bound.
             return;
+        }
+
+        self.snapper.add_block(&voted_block);
+        if let Some(observer) = &self.observer {
+            observer.block(&voted_block);
         }
 
         // Count own reject votes against each peer authority.
@@ -291,6 +408,10 @@ impl VoteTrackerState {
             } else {
                 break;
             }
+        }
+        self.snapper.update_gc_round(gc_round);
+        if let Some(observer) = &self.observer {
+            observer.gc(gc_round);
         }
 
         self.context

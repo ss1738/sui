@@ -1,14 +1,14 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use parking_lot::RwLock;
 use tokio::time::Instant;
 use tracing::info;
 
 use crate::{
-    CommitConsumerArgs, CommittedSubDag, ConsumerMonitor,
+    CommitConsumerArgs, CommitIndex, CommittedSubDag, ConsumerMonitor,
     block::{BlockAPI, VerifiedBlock},
     commit::{CommitAPI, load_committed_subdag_from_store},
     commit_consumer::ReplayMode,
@@ -17,10 +17,16 @@ use crate::{
     dag_state::DagState,
     error::ConsensusResult,
     linearizer::Linearizer,
+    snapper::SnapperCommitDecision,
+    snapper_delivery::SnapperDecisionDelivery,
     storage::Store,
     task::spawn_blocking,
     transaction_vote_tracker::TransactionVoteTracker,
 };
+
+/// How many commits before the first replayed commit have their decisions
+/// delivered again after a restart.
+pub(crate) const SNAPPER_CATCH_UP_COMMITS: CommitIndex = 64;
 
 /// Role of CommitObserver
 /// - Called by core when try_commit() returns newly committed leaders.
@@ -46,6 +52,11 @@ pub(crate) struct CommitObserver {
     /// Handle to an unbounded channel to send output commits.
     commit_finalizer_handle: CommitFinalizerHandle,
     consumer_monitor: Arc<ConsumerMonitor>,
+    /// Present only when the node enabled Snapper observation.
+    snapper_delivery: Option<SnapperDecisionDelivery>,
+    /// Decisions of stored commits, rebuilt at startup and attached to the
+    /// commits that are sent again.
+    recovered_snapper_decisions: BTreeMap<CommitIndex, Vec<SnapperCommitDecision>>,
 }
 
 impl CommitObserver {
@@ -54,6 +65,24 @@ impl CommitObserver {
         commit_consumer: CommitConsumerArgs,
         dag_state: Arc<RwLock<DagState>>,
         transaction_vote_tracker: TransactionVoteTracker,
+    ) -> Self {
+        let snapper_delivery = SnapperDecisionDelivery::new(context.clone());
+        Self::new_with_snapper_delivery(
+            context,
+            commit_consumer,
+            dag_state,
+            transaction_vote_tracker,
+            snapper_delivery,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_snapper_delivery(
+        context: Arc<Context>,
+        commit_consumer: CommitConsumerArgs,
+        dag_state: Arc<RwLock<DagState>>,
+        transaction_vote_tracker: TransactionVoteTracker,
+        snapper_delivery: Option<SnapperDecisionDelivery>,
     ) -> Self {
         let store = dag_state.read().store();
         let commit_interpreter = Linearizer::new(context.clone(), dag_state.clone());
@@ -65,14 +94,22 @@ impl CommitObserver {
         );
 
         let mut observer = Self {
-            context,
+            context: context.clone(),
             dag_state,
             store,
             transaction_vote_tracker,
             commit_interpreter,
             commit_finalizer_handle,
             consumer_monitor: commit_consumer.monitor(),
+            snapper_delivery,
+            recovered_snapper_decisions: BTreeMap::new(),
         };
+
+        // Snapper keeps its protocol state in TransactionVoteTracker. Rebuild
+        // that state from the complete persisted commit history before replaying
+        // any output commits or recovering only the post-GC proposal state.
+        observer.recover_snapper_state_from_commits();
+
         observer.recover_and_send_commits(&commit_consumer).await;
 
         // Recover blocks needed for future commits (and block proposals).
@@ -122,13 +159,28 @@ impl CommitObserver {
             subdag.decided_with_local_blocks = local;
         }
 
-        for commit in committed_sub_dags.iter() {
+        for commit in committed_sub_dags.iter_mut() {
+            if let Some(delivery) = self.snapper_delivery.as_mut() {
+                commit.snapper_decisions = delivery.decisions_for(commit);
+            }
+            let snapper_decisions = self
+                .transaction_vote_tracker
+                .resolve_snapper_committed_anchor(commit.leader, &commit.blocks);
+            if !snapper_decisions.is_empty() {
+                tracing::debug!(
+                    "Snapper resolved {} owned object version(s) at committed anchor {}",
+                    snapper_decisions.len(),
+                    commit.leader
+                );
+            }
+
             tracing::debug!(
                 "Sending commit {} leader {} to finalization and execution.",
                 commit.commit_ref,
                 commit.leader
             );
             tracing::trace!("Committed subdag: {:#?}", commit);
+            self.transaction_vote_tracker.observe_commit(commit);
             // Failures in sender.send() are assumed to be permanent
             self.send_to_finalizer(commit.clone())?;
         }
@@ -146,6 +198,84 @@ impl CommitObserver {
         self.consumer_monitor
             .report_committed(subdag.commit_ref.index, subdag.leader.round);
         self.commit_finalizer_handle.send(subdag)
+    }
+
+    /// Rebuilds Snapper's in-memory state after restart.
+    ///
+    /// Snapper decisions and object stance history live in TransactionVoteTracker
+    /// rather than DagState. The normal vote-tracker recovery below starts at
+    /// gc_round + 1, which is sufficient for future proposals but is not enough
+    /// to reconstruct decisions made by older committed anchors.
+    ///
+    /// Commits retain references to their committed sub-DAG blocks in persistent
+    /// storage, so replaying all commits in order reconstructs Snapper state
+    /// before normal consensus processing resumes.
+    fn recover_snapper_state_from_commits(&mut self) {
+        if !self.context.protocol_config.transaction_voting_enabled() {
+            return;
+        }
+
+        let last_commit = self
+            .store
+            .read_last_commit()
+            .expect("Reading the last commit should not fail");
+        let Some(last_commit) = last_commit else {
+            return;
+        };
+
+        let last_commit_index = last_commit.index();
+        info!("Recovering Snapper state from commits [1..={last_commit_index}]");
+
+        const SNAPPER_RECOVERY_BATCH_SIZE: u32 = if cfg!(test) { 3 } else { 250 };
+
+        let mut recovered_through = 0;
+        for start_index in (1..=last_commit_index).step_by(SNAPPER_RECOVERY_BATCH_SIZE as usize) {
+            let end_index = start_index
+                .saturating_add(SNAPPER_RECOVERY_BATCH_SIZE - 1)
+                .min(last_commit_index);
+
+            let commits = self
+                .store
+                .scan_commits((start_index..=end_index).into())
+                .expect("Scanning commits for Snapper recovery should not fail");
+
+            assert_eq!(
+                commits.len() as u32,
+                end_index.checked_sub(start_index).unwrap() + 1,
+                "Gap while recovering Snapper state: start index: {start_index}, end index: {end_index}, commits: {:?}",
+                commits,
+            );
+
+            for commit in commits {
+                assert_eq!(
+                    commit.index(),
+                    recovered_through + 1,
+                    "Snapper commit recovery must be contiguous"
+                );
+
+                let committed_sub_dag =
+                    load_committed_subdag_from_store(self.store.as_ref(), commit);
+
+                if let Some(delivery) = self.snapper_delivery.as_mut() {
+                    let decisions = delivery.decisions_for(&committed_sub_dag);
+                    if !decisions.is_empty() {
+                        self.recovered_snapper_decisions
+                            .insert(committed_sub_dag.commit_ref.index, decisions);
+                    }
+                }
+
+                self.transaction_vote_tracker
+                    .resolve_snapper_committed_anchor(
+                        committed_sub_dag.leader,
+                        &committed_sub_dag.blocks,
+                    );
+
+                recovered_through += 1;
+            }
+        }
+
+        assert_eq!(recovered_through, last_commit_index);
+        info!("Recovered Snapper state through commit index {last_commit_index}");
     }
 
     async fn recover_and_send_commits(&mut self, commit_consumer: &CommitConsumerArgs) {
@@ -219,6 +349,20 @@ impl CommitObserver {
         // Make sure that there is no pending commits to be written to the store.
         self.dag_state.read().ensure_commits_to_write_is_empty();
 
+        // Decisions of the commits just before the replay starts. A consumer that
+        // keeps decisions for a few commits needs them after a restart.
+        let mut snapper_catch_up = if replay_after_commit_index == 0 {
+            Vec::new()
+        } else {
+            self.recovered_snapper_decisions
+                .range(
+                    replay_after_commit_index.saturating_sub(SNAPPER_CATCH_UP_COMMITS) + 1
+                        ..=replay_after_commit_index,
+                )
+                .flat_map(|(_, decisions)| decisions.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+
         let mut seen_unfinalized_commit = false;
         for start_index in (replay_after_commit_index + 1..=last_commit_index)
             .step_by(COMMIT_RECOVERY_BATCH_SIZE as usize)
@@ -256,9 +400,16 @@ impl CommitObserver {
                 last_sent_commit_index += 1;
                 assert_eq!(commit.index(), last_sent_commit_index);
 
-                let committed_sub_dag =
+                let mut committed_sub_dag =
                     load_committed_subdag_from_store(self.store.as_ref(), commit);
+                committed_sub_dag.snapper_decisions = self
+                    .recovered_snapper_decisions
+                    .remove(&committed_sub_dag.commit_ref.index)
+                    .unwrap_or_default();
+                committed_sub_dag.snapper_catch_up = std::mem::take(&mut snapper_catch_up);
 
+                // Snapper state was already reconstructed from the complete
+                // persisted commit history before output replay began.
                 if matches!(commit_consumer.replay_mode, ReplayMode::FullEpochPaced)
                     && self.context.protocol_config.transaction_voting_enabled()
                     && committed_sub_dag.commit_ref.index <= replay_target
@@ -326,6 +477,7 @@ impl CommitObserver {
             "We should have sent all commits up to the last commit {}",
             last_commit_index
         );
+        self.recovered_snapper_decisions.clear();
 
         info!(
             "Commit observer recovery [{}..={}] completed, took {:?}",

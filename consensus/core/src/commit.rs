@@ -371,6 +371,12 @@ pub struct CommittedSubDag {
     pub decided_with_local_blocks: bool,
     /// Whether rejected transactions in this commit have been recovered from storage.
     pub recovered_rejected_transactions: bool,
+    /// Snapper decisions reached by this commit. Empty unless the node enabled
+    /// Snapper observation. Nothing in this package reads them to change execution.
+    pub snapper_decisions: Vec<crate::snapper::SnapperCommitDecision>,
+    /// Decisions of the commits before the first one sent again after a restart.
+    /// Set on that first commit only.
+    pub snapper_catch_up: Vec<crate::snapper::SnapperCommitDecision>,
 
     /// Set by CommitFinalizer.
     ///
@@ -393,6 +399,8 @@ impl CommittedSubDag {
             commit_ref,
             decided_with_local_blocks: true,
             recovered_rejected_transactions: false,
+            snapper_decisions: Vec::new(),
+            snapper_catch_up: Vec::new(),
             rejected_transactions_by_block: BTreeMap::new(),
         }
     }
